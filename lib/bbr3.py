@@ -204,11 +204,11 @@ def rollback():
 
 
 def main(argv):
-    mode, rest = (argv[0], argv[1:]) if argv else ("--dry-run", [])
+    mode, rest = (argv[0], argv[1:]) if argv else ("--apply", [])
     if mode in ("-h", "--help"):
         print("用法：bash net/bbr3.sh [--dry-run | --apply | --rollback]")
-        print("  --dry-run   仅显示计划（默认）")
-        print("  --apply     切换到 XanMod LTS 内核并持久化 BBR + fq")
+        print("  --dry-run   仅显示计划（默认直接执行）")
+        print("  --apply     兼容旧调用（现在默认执行）")
         print("  --rollback  移除元包与持久化配置（不删具体内核包）")
         return 0
     need(not rest, f"未知参数：{rest}")

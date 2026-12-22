@@ -1,15 +1,37 @@
 # vps-kit
 
-面向 Debian 12 / Ubuntu 24.04 的 systemd 系统。请从可信且只有管理员可写的完整 checkout 运行，不要把远程内容管道给 Bash。以下命令不需 root：
+面向 Debian 12 / Ubuntu 24.04 的 systemd 系统。请从可信且只有管理员可写的完整 checkout 运行。
+
+## 用法
 
 ```sh
-bash init.sh                       # install.sh 和 main.sh 同样默认只打印计划
-bash main.sh --recommended         # 推荐计划，标明阻塞项
-bash main.sh --snapshot            # 只读本地快照；不探测公网 IP
-bash stor/swap.sh --size-mib 768    # 仅预演
+bash main.sh                 # 交互菜单，选中即执行（需要 root 的操作会自己检查）
+bash main.sh --recommended   # 按推荐顺序执行
+bash main.sh --snapshot      # 只读快照，不探测公网
+bash main.sh --dry-run       # 只看计划，不执行任何东西
+bash base/preflight.sh       # 环境预检，告诉你哪些功能在这台机器上可用
 ```
 
-`bash main.sh --apply` 打开交互菜单；需要特权的操作须以 root 运行。推荐流程只对允许调度且输入 y 的模块执行，EOF/q 停止。SSH 认证项在菜单和推荐流程中都只显示说明。所有写路径在真正执行前都会再问一次（含 `stor/swap.sh --apply` 的 ZRAM 与 swapfile 分支）。没有脚本下载、执行缓存或递归清理；拒绝 --base-url，旧 --cache-dir 不读写该路径。包安装本身需要现成的、管理员信任的发行版软件源，可能联网并启动服务；无确认不安装。快照不是全面安全审计，读取失败显示未知。
+**默认就是执行**，`--dry-run` 才预演。无交互终端时任何写路径都会拒绝（返回 3），不会静默执行半截。
+
+### 组网模块怎么用
+
+三个需要你从服务商面板复制内容，脚本解析后自己执行，**不会 `eval` 你粘贴的东西**：
+
+| 模块 | 你要准备的 | 脚本做什么 |
+|---|---|---|
+| `conn/warp.sh` | Cloudflare Zero Trust 的 `cloudflared service install <token>` 那一行 | 从官方 apt 源装 cloudflared，只提取 token，用它自己执行 `cloudflared service install` |
+| `conn/komari.sh` | 面板给的 `--endpoint <地址> --token <值>`（整条安装命令也行） | 从 GitHub Release 装 agent，只提取这两个参数，生成 systemd 单元 |
+| `conn/frp.sh` | 你的 `frpc.toml` 内容 | 从 GitHub Release 装 frpc，校验是合法 toml 且有 `serverAddr`，写入 `/etc/frp/frpc.toml` |
+| `conn/ts.sh` | 不需要（官方源直接装）；登录时点它打印的链接 | 从官方源装 tailscale，`--status/--up/--down` 管理 |
+
+三者都有 `--status` 与 `--uninstall`。
+
+### 其它
+
+推荐流程只对允许调度且输入 y 的模块执行，EOF/q 停止。SSH 认证项在菜单和推荐流程中都只显示说明，需要一个独立的手动入口。所有写路径在真正执行前都会再问一次。
+
+没有脚本下载、执行缓存或递归清理；拒绝 `--base-url`，旧 `--cache-dir` 不读写该路径。包安装本身需要现成的、管理员信任的发行版软件源，可能联网并启动服务；无确认不安装。快照不是全面安全审计，读取失败显示未知。
 
 ### 原菜单功能对照
 
@@ -36,9 +58,11 @@ bash stor/swap.sh --size-mib 768    # 仅预演
 |run/node.sh|从已配置发行版来源安装 nodejs、运行版本检查；不是 NVM。|
 |run/py.sh|以普通用户新建 .vpskit-venv，不含 pip；root 菜单选择目标用户后降权进入其 home 创建。|
 |run/docker.sh|需同时有 docker.io 和 docker-compose-v2 发行版候选，验证本地 daemon 和 compose 子命令。不接受 v1 替代，可二次确认新建 bridge 网络，不接管已有网络或自动指定网段。Debian 12 如无 v2 候选将拒绝安装。|
-|conn/ts.sh|**Tailscale**：从 `pkgs.tailscale.com` 官方源安装，固定 keyring 指纹 `2596…5868`。`--status/--up/--down` 分别查看状态、登录、断开。不改 sshd、不改防火墙。|
-|conn/warp.sh、frp.sh、komari.sh|**固定产物**：需要 `/etc/vps-kit/conn/<name>.conf` 提供 VERSION/URL/SHA256，下载后必须摘要匹配才安装；无配置一律拒绝，不接受 latest 或无摘要资产。|
-|conn 安装器（lib/conn.sh）|两种模式共用：apt 官方源（源/keyring/指纹固定）与固定产物（摘要校验）。都不执行远程脚本。|
+|conn/ts.sh|**Tailscale**：从 `pkgs.tailscale.com` 官方源安装，固定 keyring 指纹 `2596…5868`。`--status/--up/--down` 管理。不改 sshd、不改防火墙。|
+|conn/warp.sh|**Cloudflare Tunnel**：从 `pkg.cloudflare.com` 官方源安装 cloudflared（指纹 `CC94…5E73`），粘贴面板命令后只提取 token 自己执行。`--status/--uninstall`。|
+|conn/komari.sh|**Komari Agent**：从 GitHub Release 装对应架构的 agent（按公布大小 + ELF 头校验），粘贴 `--endpoint/--token` 后生成 systemd 单元。`--status/--uninstall`。|
+|conn/frp.sh|**frp 客户端**：从 GitHub Release 装 frpc（同样校验），粘贴 `frpc.toml`（必须含 `serverAddr`，拒绝 exec/command 等键）。`--status/--config/--uninstall`。|
+|conn 安装器（lib/conn.sh）|两种模式共用：apt 官方源（源/keyring/指纹固定）与固定产物（摘要校验）。都不 eval、不执行远程脚本。|
 |clean/cache.sh|预览并确认 APT clean；不 autoremove、不递归删临时目录。|
 |clean/logs.sh|`--vacuum --time 7d` / `--vacuum --size 100M` 回收旧 journal；**`--truncate` 只截断 `State: ARCHIVED` 的归档文件**，活动日志（ONLINE）绝不触碰。无 TTY 不执行（退出 3）。|
 |clean/snap.sh|默认 dry-run 只读列出 snap 清单及 `var/snap/`、`root/snap/`、`~/snap/` 数据路径。`--apply` 只生成计划；**`--remove` 才真正卸载**：逐项确认 + 末次确认后执行 `snap remove`（不带 `--purge`），随后用 `snap list` 读回确认已消失。不删除任何用户数据目录；无 TTY 直接拒绝（退出 2）。|

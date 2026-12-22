@@ -1103,7 +1103,7 @@ class EntryTests(unittest.TestCase):
                 shutil.copyfile(ROOT/name,dest)
             before={p.relative_to(base):p.stat().st_mtime_ns for p in base.rglob("*")}
             for cmd in (["bash","hard/auth.sh"], [sys.executable,"-I","lib/ssh_auth.py"],
-                        ["bash","main.sh"],["bash","flow/recommended.sh"]):
+                        ["bash","main.sh","--dry-run"],["bash","flow/recommended.sh","--dry-run"]):
                 r=subprocess.run(cmd,cwd=base,capture_output=True,text=True,check=True)
                 self.assertIn("dry-run",r.stdout)
                 if cmd[1] in ("main.sh","flow/recommended.sh"):

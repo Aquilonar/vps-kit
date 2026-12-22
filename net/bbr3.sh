@@ -5,9 +5,9 @@ here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 root=$(cd -- "$here/.." && pwd -P)
 
 # 只有写路径需要 root + 交互终端；dry-run / --help 任何人可跑。
-mutating=false
+mutating=true
 for arg in "$@"; do
-    [[ $arg == --apply || $arg == --rollback ]] && mutating=true
+    [[ $arg == --dry-run ]] && mutating=false
 done
 
 if $mutating; then

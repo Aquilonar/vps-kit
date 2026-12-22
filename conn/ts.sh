@@ -26,9 +26,9 @@ detect_suite() {
 
 usage() {
     cat <<'TXT'
-用法：bash conn/ts.sh [--dry-run | --apply | --status | --up | --down]
-  --dry-run  仅显示计划（默认）
-  --apply    从 Tailscale 官方源安装 tailscale
+用法：bash conn/ts.sh [--dry-run | --status | --up | --down]
+  无参数     从 Tailscale 官方源安装 tailscale（默认直接执行）
+  --dry-run  仅显示计划
   --status   只读显示 tailscale 状态
   --up       登录并接入网络（会打印授权链接）
   --down     断开并登出本机
@@ -59,10 +59,11 @@ do_down() {
 }
 
 main() {
-    local mode=dry
+    local mode=apply
     case ${1-} in
-        ''|--dry-run) mode=dry ;;
-        --apply) mode=apply ;;
+        '') mode=apply ;;
+        --dry-run) mode=dry ;;
+        --apply) mode=apply ;;  # 兼容旧调用
         --status) mode=status ;;
         --up) mode=up ;;
         --down) mode=down ;;

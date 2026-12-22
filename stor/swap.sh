@@ -152,14 +152,14 @@ add_swapfile() (
 )
 
 main() {
-    local apply=false mib='' disk='' answer
+    local apply=true mib='' disk='' answer
     while (($#)); do
         case $1 in
-            --apply) apply=true ;;
+            --apply) : ;;  # 兼容旧调用
             --dry-run) apply=false ;;
             --swapfile-mib) disk=${2:?缺少 MiB}; shift ;;
             --size-mib) mib=${2:?缺少 MiB}; shift ;;
-            -h|--help) echo "用法: bash stor/swap.sh [--dry-run|--apply] [--size-mib 正整数 | --swapfile-mib 正整数]"; return ;;
+            -h|--help) echo "用法: bash stor/swap.sh [--dry-run] [--size-mib 正整数 | --swapfile-mib 正整数]（默认执行）"; return ;;
             *) fail "未知参数: $1"; return 1 ;;
         esac
         shift

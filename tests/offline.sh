@@ -32,19 +32,20 @@ for c in systemctl systemd-detect-virt modprobe swapon swapoff curl apt apt-get 
     printf '#!/bin/sh\necho "%s" >> "$FORBIDDEN"\nexit 90\n' "$c" > "$t/bin/$c"
     chmod +x "$t/bin/$c"
 done
+# 入口默认直接执行；预演必须显式 --dry-run（这是本门禁要固定下来的语义）。
 for f in main.sh init.sh install.sh flow/recommended.sh stor/swap.sh; do
-    args=()
+    args=(--dry-run)
     [[ $f == stor/* ]] || args+=(--cache-dir "$t/no-cache")
     PATH="$t/bin:$PATH" FORBIDDEN="$t/forbidden" bash "$f" "${args[@]}" >"$t/out" 2>&1
-    grep -q dry-run "$t/out"
+    grep -q 'dry-run' "$t/out"
 done
 [[ ! -e "$t/forbidden" && ! -e "$t/no-cache" ]]
 # The menu and the recommended flow must keep both manual write paths blocked and
 # must never pass --apply/--experimental-apply to them.
 for rel in hard/port.sh hard/ufw.sh; do
-    PATH="$t/bin:$PATH" FORBIDDEN="$t/forbidden" bash main.sh > "$t/menu" 2>&1
+    PATH="$t/bin:$PATH" FORBIDDEN="$t/forbidden" bash main.sh --dry-run > "$t/menu" 2>&1
     grep -q "\[阻塞\] .*$rel" "$t/menu"
-    PATH="$t/bin:$PATH" FORBIDDEN="$t/forbidden" bash flow/recommended.sh > "$t/rec" 2>&1
+    PATH="$t/bin:$PATH" FORBIDDEN="$t/forbidden" bash flow/recommended.sh --dry-run > "$t/rec" 2>&1
     grep -q "跳过（阻塞）.*$rel" "$t/rec"
 done
 if grep -nE 'hard/(port|ufw)\.sh[^|]*--(experimental-)?apply' main.sh flow/recommended.sh; then
@@ -61,9 +62,10 @@ for i in missing symlink; do
     if PATH="$t/bin:$PATH" FORBIDDEN="$t/forbidden" bash "$t/checkout/main.sh" >"$t/out" 2>&1; then exit 1; fi
 done
 [[ ! -e "$t/forbidden" ]]
+# 默认执行路径在无终端时必须拒绝（返回 3），不能静默地做什么。
 for entry in main.sh stor/swap.sh; do
-    rc=0; bash "$entry" --apply </dev/null || rc=$?
-    expect_rc "$entry 无终端 --apply 拒绝" "$rc" 3
+    rc=0; bash "$entry" </dev/null || rc=$?
+    expect_rc "$entry 无终端拒绝" "$rc" 3
 done
 # Every suite runs under a hard wall-clock cap (300s): a hang must surface as rc 124
 # instead of an unbounded wait.

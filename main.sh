@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-DRY_RUN=true
+DRY_RUN=false
 recommended=false
 snapshot=false
-usage() { echo 'bash main.sh [--dry-run | --apply] [--recommended | --snapshot]（仅本地 checkout；无缓存）'; }
+usage() { echo 'bash main.sh [--dry-run] [--recommended | --snapshot]（仅本地 checkout；默认直接执行）'; }
 while (($#)); do
     case $1 in
-        --apply) DRY_RUN=false ;;
         --dry-run) DRY_RUN=true ;;
+        --apply) : ;;  # 兼容旧调用：现在默认就执行
         --recommended) recommended=true ;;
         --snapshot) snapshot=true ;;
         --base-url) echo '已移除远程脚本来源。' >&2; exit 2 ;;
@@ -125,10 +125,9 @@ run_module() {
             if ((EUID!=0)); then warn "$1 需要 root"; return 2; fi ;;
     esac
     case "$1" in
-        net/bbr3.sh) bash "$file" --apply ;;
-        conn/ts.sh) bash "$file" --apply ;;
-        clean/snap.sh) bash "$file" --remove ;;
-        stor/swap.sh) bash "$file" --apply ;;
+        net/bbr3.sh) bash "$file" ;;
+        conn/ts.sh) bash "$file" ;;
+        clean/snap.sh) bash "$file" ;;
         *) bash "$file" ;;
     esac
 }
