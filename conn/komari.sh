@@ -1,41 +1,49 @@
 #!/usr/bin/env bash
-# =================================================================
-# VPSKit Module: conn/komari.sh
-# Description: 通用命令粘贴执行器 (用于安装 Komari 等)
-# =================================================================
-set -Eeuo pipefail
+set -euo pipefail
 
-# 颜色定义
-C_CYAN="\033[1;36m"; C_GREEN="\033[1;32m"; C_RESET="\033[0m"; C_YELLOW="\033[1;33m"
+CONN_PRODUCT='Komari probe client'
+# No canonical publisher/release endpoint has been established for this checkout.
+CONN_TRUSTED_PREFIX=''
+CONN_PINNED_VERSION=''
+CONN_PINNED_URL=''
+CONN_PINNED_SHA256=''
+CONN_BLOCK_REASON='阻塞：无法从仓库现有证据确认 Komari 客户端的规范发布者/发行源、固定发行物与摘要；探针服务端地址和凭据也未定义。'
 
-main() {
-    clear
-    echo -e "${C_CYAN}=========================================="
-    echo -e "       Komari 客户端通用安装器"
-    echo -e "==========================================${C_RESET}"
-    echo
-    echo -e "${C_YELLOW}请在下方粘贴你的完整安装命令 (Shift+Insert 或 右键粘贴):${C_RESET}"
-    echo -e "------------------------------------------------------"
-    
-    # 核心：读取用户粘贴的完整命令
-    # 使用 -r 处理转义符，使用 /dev/tty 确保在复杂环境下也能捕获输入
-    read -r -p "> " USER_CMD </dev/tty
-
-    if [[ -z "$USER_CMD" ]]; then
-        echo -e "\033[1;31m❌ 未检测到内容，操作取消。${C_RESET}"
-        exit 1
-    fi
-
-    echo -e "------------------------------------------------------"
-    echo -e "${C_GREEN}🚀 正在执行你粘贴的命令...${C_RESET}"
-    echo
-
-    # 执行粘贴的内容
-    # 注意：这里直接 eval 执行，支持管道、换行符和多参数
-    eval "$USER_CMD"
-
-    echo
-    echo -e "${C_GREEN}✅ 执行完毕。${C_RESET}"
+conn_validate_release_lock() {
+    [[ -n $CONN_TRUSTED_PREFIX && -n $CONN_PINNED_VERSION && -n $CONN_PINNED_URL && -n $CONN_PINNED_SHA256 ]] || return 1
+    [[ $CONN_PINNED_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+([._+-][A-Za-z0-9.-]+)?$ ]] || return 1
+    [[ $CONN_PINNED_URL == "$CONN_TRUSTED_PREFIX"* && $CONN_PINNED_URL == *"$CONN_PINNED_VERSION"* ]] || return 1
+    [[ $CONN_PINNED_URL =~ ^https://[A-Za-z0-9._/-]+$ ]] || return 1
+    [[ $CONN_PINNED_URL != *..* && $CONN_PINNED_URL != */latest/* ]] || return 1
+    [[ $CONN_PINNED_SHA256 =~ ^[[:xdigit:]]{64}$ ]] || return 1
 }
 
-main "$@"
+# 下载路径未实现：接入需先固定来源 + SHA-256 + 执行门，并重新验收。
+# 原先这里只构造 curl argv 而从不执行，属死代码，已删除；模块内不再含 curl 字面量。
+
+conn_verify_download() {
+    local file=${1-} result actual
+    conn_validate_release_lock || return 2
+    [[ -n $file && -f $file && ! -L $file ]] || return 2
+    result=$(/usr/bin/sha256sum -- "$file") || return 2
+    actual=${result%% *}
+    [[ $actual == "$CONN_PINNED_SHA256" ]]
+}
+
+conn_main() {
+    case ${1-} in
+        ''|--dry-run) ;;
+        --help|-h) echo '用法：bash conn/komari.sh [--dry-run|--apply]（默认仅预演）'; return 0 ;;
+        --apply) echo '阻塞：该模块没有获准的安装/apply 路径；未下载、未安装、未更改系统。' >&2; return 2 ;;
+        *) echo '用法：bash conn/komari.sh [--dry-run|--apply]' >&2; return 2 ;;
+    esac
+    echo "dry-run：$CONN_PRODUCT 安装路径仅在固定来源、版本与 SHA-256 全部审核后才可计划；当前不下载、不安装。"
+    if conn_validate_release_lock; then
+        printf '已锁定候选：%s %s %s（仅计划；下载未实现）\n' "$CONN_PRODUCT" "$CONN_PINNED_VERSION" "$CONN_PINNED_SHA256"
+        return 0
+    fi
+    echo "$CONN_BLOCK_REASON" >&2
+    return 2
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then conn_main "$@"; fi

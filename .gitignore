@@ -1,0 +1,6 @@
+# Python bytecode from in-tree imports / test runs
+__pycache__/
+*.py[cod]
+
+# Local test scratch
+*.tmp

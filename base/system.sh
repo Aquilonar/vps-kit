@@ -1,108 +1,92 @@
 #!/usr/bin/env bash
-# =================================================================
-# VPSKit Module: base/system.sh
-# Description: 智能设置时区与主机名 (兼容 VPS 与 Container)
-# =================================================================
-set -Eeuo pipefail
+set -euo pipefail
 
-C_GREEN="\033[1;32m"
-C_YELLOW="\033[1;33m"
-C_RED="\033[1;31m"
-C_RESET="\033[0m"
-
-info() { echo -e "${C_GREEN}>>> $*${C_RESET}"; }
-warn() { echo -e "${C_YELLOW}⚠ $*${C_RESET}"; }
-
-# --- 1. 获取当前时区的健壮方法 ---
-get_current_tz() {
-    # 优先使用 timedatectl
-    if command -v timedatectl >/dev/null 2>&1; then
-        local tz
-        tz=$(timedatectl show --property=Timezone --value 2>/dev/null || true)
-        [[ -n "$tz" ]] && { echo "$tz"; return; }
-    fi
-
-    # 其次尝试读取 /etc/timezone
-    if [[ -f /etc/timezone ]]; then
-        cat /etc/timezone
-        return
-    fi
-
-    # 最后尝试解析 /etc/localtime 软链接
-    if [[ -L /etc/localtime ]]; then
-        readlink /etc/localtime | sed 's#^.*/zoneinfo/##'
-        return
-    fi
-
-    echo "Etc/UTC" # 默认回退
-}
-
-# --- 2. 主机名检查与设置 ---
-setup_hostname() {
-    local current_hostname
-    current_hostname=$(hostname)
-
-    if [[ "$current_hostname" =~ ^[a-zA-Z0-9-]+$ ]] && [[ "$current_hostname" != "localhost" ]]; then
-        info "当前主机名 [$current_hostname] 合规，无需修改。"
-    else
-        warn "检测到主机名异常或为默认值: $current_hostname"
-        # 容器环境下 hostnamectl 必失败，我们只在有该命令且非容器时运行
-        if command -v hostnamectl >/dev/null 2>&1 && [[ ! -f /.dockerenv ]]; then
-            read -r -p "请输入新的主机名: " new_hostname </dev/tty
-            if [[ -n "$new_hostname" ]]; then
-                hostnamectl set-hostname "$new_hostname" || warn "hostnamectl 设置失败"
-                sed -i "s/127.0.1.1.*/127.0.1.1 $new_hostname/g" /etc/hosts || true
-                info "主机名已更新为: $new_hostname"
+# The caller supplies a hosts path only in local fixture tests.
+change_name() (
+    local hosts=$1 old=$2 new=$3 tmp static signature
+    static=$(hostnamectl --static) || return 1
+    [[ $static == "$old" ]] || { echo '静态名与运行名不同；请手动处理。' >&2; return 1; }
+    [[ -f $hosts && ! -L $hosts ]] || return 1
+    signature=$(stat -c '%d:%i:%s:%y:%z' "$hosts") || return 1
+    tmp=$(mktemp -- "${hosts}.XXXXXX") || return 1
+    local attempted=false staged_id
+    finish_name() {
+        local rc=$? current_id
+        trap '' INT TERM
+        trap - EXIT
+        if ((rc != 0)) && $attempted; then
+            current_id=$(stat -c '%d:%i' -- "$hosts") || current_id=unknown
+            if [[ $current_id == "$staged_id" ]]; then
+                echo 'hosts 已提交，保留新主机名。' >&2
+            elif [[ $current_id == "${signature%%:*}:${original_inode}" ]]; then
+                if [[ $(hostname) != "$old" || $(hostnamectl --static) != "$static" ]]; then
+                    if hostnamectl set-hostname -- "$old" && [[ $(hostname) == "$old" && $(hostnamectl --static) == "$static" ]]; then
+                        echo '已恢复原主机名。' >&2
+                    else
+                        printf '回滚未验证：检查 hostname、hostnamectl --static 和 %q；确认后用 hostnamectl set-hostname -- %q 恢复。\n' "$hosts" "$old" >&2
+                    fi
+                fi
+            else
+                echo 'hosts 身份不确定，未自动回滚。请核对 hostnamectl --static 与 hosts 映射。' >&2
             fi
-        else
-            warn "当前环境不支持修改主机名 (可能是容器)，跳过。"
         fi
-    fi
-}
-
-# --- 3. 时区检查与设置 ---
-setup_timezone() {
-    local target_tz="Asia/Shanghai"
-    local current_tz
-    current_tz=$(get_current_tz)
-
-    if [[ "$current_tz" == "$target_tz" ]]; then
-        info "当前时区已是 $target_tz，无需修改。"
+        rm -f -- "$tmp"
+        exit "$rc"
+    }
+    trap finish_name EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    local original_inode
+    IFS=: read -r _ original_inode _ <<< "$signature"
+    staged_id=$(stat -c '%d:%i' -- "$tmp") || return 1
+    cp --preserve=all -- "$hosts" "$tmp" || return 1
+    awk -v n="$new" -v old="$old" '
+      $1=="127.0.1.1" {
+        if (++seen>1 || NF<2 || $2 ~ /^#/) exit 1
+        if ($2!=old && $2!=n) {sub(/^[[:space:]]*127\.0\.1\.1[[:space:]]+/, "127.0.1.1 " n " "); print; next}
+        sub(/^[[:space:]]*127\.0\.1\.1[[:space:]]+[^[:space:]#]+/, "127.0.1.1 " n)
+      }
+      {print}
+      END {if(!seen) print "127.0.1.1",n}
+    ' "$hosts" > "$tmp" || return 1
+    awk -v old="$old" -v new="$new" '
+      {sub(/#.*/, "")}
+      $1=="127.0.1.1" && FILENAME==ARGV[1] {
+        for(i=(($2==old || $2==new)?3:2);i<=NF;i++) alias[++n]=$i
+      }
+      $1=="127.0.1.1" && FILENAME==ARGV[2] {
+        count++; if($2!=new || NF!=2+n) bad=1
+        for(i=1;i<=n;i++) if($(i+2)!=alias[i]) bad=1
+      }
+      END{exit (count!=1 || bad)}
+    ' "$hosts" "$tmp" || return 1
+    attempted=true
+    if hostnamectl set-hostname -- "$new" && [[ $(hostname) == "$new" && $(hostnamectl --static) == "$new" ]] &&
+       [[ ! -L $hosts && $(stat -c '%d:%i:%s:%y:%z' "$hosts") == "$signature" ]] &&
+       mv -T -- "$tmp" "$hosts"; then
+        printf '已更新主机名及 hosts：%s\n' "$new"
     else
-        info "正在调整时区: $current_tz -> $target_tz"
-        
-        # 兼容性设置方法
-        if command -v timedatectl >/dev/null 2>&1; then
-            timedatectl set-timezone "$target_tz" 2>/dev/null || true
-        fi
-        
-        # 传统的软链接方法 (对容器最有效)
-        if [[ -f "/usr/share/zoneinfo/$target_tz" ]]; then
-            ln -sf "/usr/share/zoneinfo/$target_tz" /etc/localtime
-            echo "$target_tz" > /etc/timezone
-            info "时区设置完成: $(date)"
-        else
-            warn "未找到时区文件 /usr/share/zoneinfo/$target_tz，可能需要安装 tzdata"
-        fi
+        echo '主机名事务未正常完成。' >&2
+        return 1
     fi
+)
+
+hostname_prompt() {
+    local old answer new
+    old=$(hostname) || return 1
+    printf '当前主机名 %q。修改？[y/N，q退出] ' "$old" >&2
+    IFS= read -r answer || return 0
+    [[ ${answer,,} == y ]] || return 0
+    printf '新的单标签主机名（q取消）：' >&2
+    IFS= read -r new || return 0
+    [[ -n $new && ${new,,} != q ]] || return 0
+    local LC_ALL=C
+    [[ $new =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]] || { echo '无效主机名' >&2; return 1; }
+    [[ $new != "$old" ]] || return 0
+    change_name "$1" "$old" "$new"
 }
 
-# --- 4. 时间同步 ---
-ensure_ntp() {
-    if command -v timedatectl >/dev/null 2>&1 && [[ ! -f /.dockerenv ]]; then
-        timedatectl set-ntp true || true
-        info "已激活 NTP 自动时间同步。"
-    else
-        warn "当前环境不支持 timedatectl NTP 设置，跳过。"
-    fi
-}
-
-main() {
-    [[ "$(id -u)" -eq 0 ]] || { echo "❌ 必须以 root 权限运行"; exit 1; }
-    setup_hostname
-    setup_timezone
-    ensure_ntp
-    echo -e "\n${C_GREEN}系统环境配置检查完毕！${C_RESET}"
-}
-
-main
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    [[ -t 0 ]] || { echo '无交互终端：保持主机名、时区及 NTP 不变。'; exit 0; }
+    hostname_prompt /etc/hosts
+fi
