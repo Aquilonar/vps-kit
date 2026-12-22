@@ -1,156 +1,117 @@
 #!/usr/bin/env bash
-# Komari 探针客户端。
+# Komari Agent（按面板给出的命令安装）。
 #
 # 用法：bash conn/komari.sh
-#   1. 从 Komari 官方 GitHub Release 下载对应架构的 agent（用 GitHub 公布的大小校验）
-#   2. 提示你粘贴面板给出的启动参数，例如：
-#        --endpoint https://panel.example.com --token abcdef
-#      也接受面板复制的整条安装命令（形如管道安装脚本再接 --endpoint ... --token ...），
-#      本脚本只从中提取 --endpoint / --token，自己生成 systemd 单元，不执行你粘贴的命令
-#   3. 启动并校验服务 active
+#   把 Komari 面板「添加服务器」里那条命令整段粘贴进来，例如：
+#     curl -fsSL https://raw.githubusercontent.com/komari-monitor/komari-agent/refs/heads/main/install.sh \
+#       | bash -s -- -e https://panel.example.com -t <token> --interval 3
+#   脚本会：
+#     1. 校验这段内容确实是 komari-agent 官方安装脚本（域名、路径、参数白名单）
+#     2. 自己下载该脚本（不经过 shell 管道），核对内容像安装器
+#     3. 用它 + 你粘贴的全部参数执行，因此间隔、禁用 web-ssh、版本、安装目录都会生效
+#     4. 校验 komari-agent 服务处于 active
+#   也接受只粘贴参数（以 - 开头），此时用官方 main 分支的安装脚本。
 #
-# 不 eval、不执行远程脚本。
+# 不 eval 你的粘贴内容，也不执行除官方安装脚本之外的任何东西。
 set -uo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 root=$(cd -- "$here/.." && pwd -P)
 source "$root/lib/conn.sh"
 
 UNIT=komari-agent.service
-BIN=/usr/local/bin/komari-agent
-WORKDIR=/opt/komari
-API=https://api.github.com/repos/komari-monitor/komari-agent/releases/latest
-DL_PREFIX=https://github.com/komari-monitor/komari-agent/releases/download/
+DEFAULT_INSTALLER=https://raw.githubusercontent.com/komari-monitor/komari-agent/refs/heads/main/install.sh
+# 只允许官方仓库下的安装脚本
+INSTALLER_RE='^https://raw\.githubusercontent\.com/komari-monitor/komari-agent/(refs/(heads|tags)/[A-Za-z0-9._/-]+|main|master)/install\.sh$'
+# 参数里的每个词：允许 URL/路径/数字等，禁止 shell 元字符
+TOKEN_RE='^[A-Za-z0-9._~:/?#@!%,=+*-]+$'
 
 usage() {
     cat <<'TXT'
 用法：bash conn/komari.sh [--dry-run | --status | --uninstall]
-  无参数       安装 komari-agent 并粘贴面板参数完成配置（默认直接执行）
+  无参数       粘贴面板命令，按你给的参数安装并配置（默认直接执行）
   --dry-run    只显示将要做的事
-  --status     显示服务状态与参数
+  --status     显示服务状态与面板地址
   --uninstall  停止并卸载
 TXT
 }
 
-arch_tag() {
-    case $(uname -m) in
-        x86_64) echo amd64 ;;
-        aarch64|arm64) echo arm64 ;;
-        armv7l) echo arm ;;
-        i386|i686) echo 386 ;;
-        loongarch64) echo loong64 ;;
-        *) return 1 ;;
-    esac
-}
-
-# 从任意粘贴内容里提取 --endpoint 与 --token（也接受 -e / -t 与 = 形式）。
-parse_args() {
-    local text=${1-} ep='' tok=''
-    # 把可能的换行压平，便于逐词扫描
+# 从粘贴内容里解析出「安装脚本 URL」与「参数列表」。
+# 输出两行：第一行是 URL，第二行是以空格分隔的参数。
+parse_panel() {
+    local text=${1-}
+    text=${text//$'\r'/}
     text=${text//$'\n'/ }
-    local -a w=()
-    read -r -a w <<<"$text"
-    local i
-    for ((i = 0; i < ${#w[@]}; i++)); do
-        case ${w[i]} in
-            --endpoint|-e) ep=${w[i+1]-} ;;
-            --endpoint=*) ep=${w[i]#--endpoint=} ;;
-            --token|-t) tok=${w[i+1]-} ;;
-            --token=*) tok=${w[i]#--token=} ;;
-        esac
+    text=${text#"${text%%[![:space:]]*}"}
+    text=${text%"${text##*[![:space:]]}"}
+    [[ -n $text ]] || return 1
+
+    local url='' args=''
+    if [[ $text == *'|'* ]]; then
+        # 管道形式：<下载命令> | bash -s -- <参数>
+        local left=${text%%|*} right=${text#*|}
+        # 左半部分里的 URL
+        if [[ $left =~ https://[^[:space:]|]+ ]]; then
+            url=${BASH_REMATCH[0]}
+        else
+            return 1
+        fi
+        # 右半部分必须是以 bash/sh 开头的一条简单命令
+        right=${right#"${right%%[![:space:]]*}"}
+        [[ $right =~ ^(sudo[[:space:]]+)?(bash|sh)([[:space:]]+-s[[:space:]]+--)?([[:space:]]+(.*))?$ ]] || return 1
+        args=${BASH_REMATCH[5]-}
+        # 右半部分不允许再出现管道或分号
+        [[ $right != *'|'* && $right != *';'* && $right != *'&'* ]] || return 1
+    else
+        # 只有参数
+        [[ $text == -* ]] || return 1
+        url=$DEFAULT_INSTALLER
+        args=$text
+    fi
+
+    [[ $url =~ $INSTALLER_RE ]] || return 1
+
+    local -a words=() ok=()
+    read -r -a words <<<"$args"
+    local w
+    for w in "${words[@]}"; do
+        [[ $w =~ $TOKEN_RE ]] || return 1
+        ok+=("$w")
     done
-    ep=${ep#\"}; ep=${ep%\"}
-    tok=${tok#\"}; tok=${tok%\"}
-    [[ $ep =~ ^https?://[A-Za-z0-9._~:/?#@!$\&\047()*+,%=-]+$ ]] || return 1
-    [[ $tok =~ ^[A-Za-z0-9._~+/=-]{8,}$ ]] || return 1
-    printf '%s\n%s\n' "$ep" "$tok"
+    # 必须含 endpoint 与 token（或 auto-discovery）。允许 = 与分离两种写法。
+    local joined=" ${ok[*]-} "
+    local has_ep=false has_tok=false has_disc=false
+    [[ $joined == *' --endpoint '* || $joined == *' -e '* || $joined == *' --endpoint='* ]] && has_ep=true
+    [[ $joined == *' --token '* || $joined == *' -t '* || $joined == *' --token='* ]] && has_tok=true
+    [[ $joined == *' --auto-discovery '* || $joined == *' --auto-discovery='* ]] && has_disc=true
+    $has_disc || { $has_ep && $has_tok; } || return 1
+
+    printf '%s\n%s\n' "$url" "${ok[*]-}"
 }
 
-fetch_release() {
-    # 只读 GitHub API 拿 tag 与 asset 大小，用于事后校验下载完整性。
+# 下载官方安装脚本到临时文件，并做最低限度的形状检查。
+fetch_installer() {
+    local url=$1 tmp=$2
     command -v curl >/dev/null 2>&1 || conn_die '缺少 curl；先运行 base/pkgs.sh'
-    command -v python3 >/dev/null 2>&1 || conn_die '缺少 python3；先运行 base/pkgs.sh'
-    RELEASE_JSON=$(curl --fail --silent --show-error --location \
-        --proto '=https' --tlsv1.2 --max-redirs 3 "$API") ||
-        conn_die '无法读取 Komari release 信息；未做任何修改'
-    RELEASE_TAG=$(printf '%s' "$RELEASE_JSON" | python3 -c 'import json,sys;print(json.load(sys.stdin)["tag_name"])') ||
-        conn_die '无法解析 release tag'
-    [[ $RELEASE_TAG =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || conn_die "异常 tag：$RELEASE_TAG"
-}
-
-asset_size() {
-    local name=$1
-    printf '%s' "$RELEASE_JSON" | python3 -c '
-import json,sys
-name=sys.argv[1]
-for a in json.load(sys.stdin)["assets"]:
-    if a["name"]==name:
-        print(a["size"]); break
-' "$name"
-}
-
-install_agent() {
-    local tag arch name url size tmp actual
-    arch=$(arch_tag) || conn_die "不支持的架构 $(uname -m)"
-    fetch_release
-    tag=$RELEASE_TAG
-    name="komari-agent-linux-$arch"
-    url="$DL_PREFIX$tag/$name"
-    size=$(asset_size "$name")
-    [[ $size =~ ^[1-9][0-9]+$ ]] || conn_die "release $tag 中没有 $name；未做任何修改"
-
-    tmp=$(mktemp) || conn_die '无法创建临时文件'
-    # shellcheck disable=SC2064
-    trap "rm -f -- '$tmp'" EXIT
-
-    echo "下载 $name $tag（$size 字节）…"
     curl --fail --silent --show-error --location \
         --proto '=https' --proto-redir '=https' --tlsv1.2 --max-redirs 3 \
-        --output "$tmp" "$url" || conn_die "下载失败：$url"
-
-    actual=$(stat -c %s "$tmp")
-    [[ $actual == "$size" ]] || conn_die "大小不匹配（期望 $size，实际 $actual）；未安装"
-    head -c 4 "$tmp" | od -An -tx1 | tr -d ' \n' | grep -q '^7f454c46' ||
-        conn_die '下载内容不是 ELF 可执行文件；未安装'
-
-    install -d -m 0755 "$WORKDIR"
-    install -m 0755 -- "$tmp" "$BIN" || conn_die "安装到 $BIN 失败"
-    "$BIN" --version >/dev/null 2>&1 || conn_die "安装后无法执行 $BIN"
-    echo "已安装：$BIN（$tag）"
-}
-
-write_unit() {
-    local ep=$1 tok=$2
-    cat >"/etc/systemd/system/$UNIT" <<EOF
-[Unit]
-Description=Komari Agent
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-WorkingDirectory=$WORKDIR
-ExecStart=$BIN --endpoint $ep --token $tok
-Restart=always
-RestartSec=5s
-Environment="GODEBUG=disablethp=1"
-
-[Install]
-WantedBy=multi-user.target
-EOF
-    chmod 0644 "/etc/systemd/system/$UNIT"
-    systemctl daemon-reload
+        --output "$tmp" "$url" || conn_die "下载安装脚本失败：$url"
+    [[ -s $tmp ]] || conn_die '安装脚本为空；未执行'
+    [[ $(head -c 2 "$tmp") == '#!' ]] || conn_die '下载内容不是脚本；未执行'
+    grep -q 'komari-agent' "$tmp" || conn_die '下载内容不像是 komari-agent 安装脚本；未执行'
 }
 
 status() {
-    if [[ ! -x $BIN ]]; then echo 'komari-agent 未安装。'; return 1; fi
-    echo "二进制：$BIN"
-    if [[ -f /etc/systemd/system/$UNIT ]]; then
-        local ep
-        ep=$(sed -n 's/^ExecStart=.*--endpoint \([^ ]*\).*/\1/p' "/etc/systemd/system/$UNIT")
-        echo "面板地址：${ep:-?}"
-        echo "服务：$(systemctl is-active "$UNIT" 2>/dev/null || echo unknown)"
-    else
-        echo '服务单元不存在。'
+    if ! [[ -f /etc/systemd/system/$UNIT ]]; then
+        echo 'komari-agent 服务未安装。'
+        command -v komari-agent >/dev/null 2>&1 && echo "二进制：$(command -v komari-agent)"
+        return 1
+    fi
+    local ep
+    ep=$(sed -n 's/^ExecStart=.*--endpoint \([^ ]*\).*/\1/p' "/etc/systemd/system/$UNIT" | head -1)
+    echo "面板地址：${ep:-?}"
+    echo "服务：$(systemctl is-active "$UNIT" 2>/dev/null || echo unknown)"
+    if systemctl is-active --quiet "$UNIT"; then
+        journalctl -u "$UNIT" -n 5 --no-pager 2>/dev/null | sed 's/^/  /'
     fi
 }
 
@@ -162,8 +123,8 @@ do_uninstall() {
     systemctl disable --now "$UNIT" 2>/dev/null || true
     rm -f "/etc/systemd/system/$UNIT"
     systemctl daemon-reload 2>/dev/null || true
-    rm -f "$BIN"
-    echo '已卸载。'
+    rm -f /usr/local/bin/komari-agent /opt/komari/agent 2>/dev/null || true
+    echo '已卸载（保留 /opt/komari 下的数据）。'
 }
 
 main() {
@@ -173,7 +134,7 @@ main() {
         --dry-run) mode=dry ;;
         --status) mode=status ;;
         --uninstall) mode=uninstall ;;
-        --apply) mode=apply ;;
+        --apply) mode=apply ;;  # 兼容旧调用
         -h|--help) usage; return 0 ;;
         *) usage >&2; return 2 ;;
     esac
@@ -183,61 +144,71 @@ main() {
         uninstall) do_uninstall; return $? ;;
     esac
 
-    local arch=''
-    arch=$(arch_tag 2>/dev/null || true)
-
     if [[ $mode == dry ]]; then
-        echo 'dry-run：Komari Agent 计划'
-        echo "  1. 读取 $API 取最新 tag"
-        echo "  2. 下载 komari-agent-linux-${arch:-?} 并按 GitHub 公布的大小校验"
-        echo "  3. 提示你粘贴面板命令（--endpoint ... --token ...）"
-        echo "  4. 生成 $UNIT 并启动，校验 active"
+        echo 'dry-run：Komari Agent 安装计划'
+        echo "  安装脚本只接受：$INSTALLER_RE"
+        echo '  解析你粘贴的命令，取出脚本地址与全部参数（间隔、版本、安装目录都会保留）'
+        echo '  自己下载脚本 → 形状检查 → 用你的参数执行 → 校验 komari-agent 服务 active'
+        echo '  不会执行你粘贴内容里的原始 shell 片段'
         return 0
     fi
 
     (( EUID == 0 )) || conn_die '安装需要 root；未更改系统'
-    [[ -t 0 ]] || conn_die '需要交互终端以粘贴参数；未执行'
+    [[ -t 0 ]] || conn_die '需要交互终端以粘贴命令；未执行'
 
-    echo '第 1 步：安装 komari-agent'
-    install_agent || return 1
-
+    echo '第 1 步：粘贴 Komari 面板给出的安装命令'
+    echo '  Komari 面板 → 服务器 → 添加 → 复制那一整行，例如：'
+    echo '    curl -fsSL https://raw.githubusercontent.com/komari-monitor/komari-agent/refs/heads/main/install.sh \\'
+    echo '      | bash -s -- -e https://panel.example.com -t <token> --interval 3'
+    echo '  以单独一行 . 结束（可直接回车取消）。'
     echo
-    echo '第 2 步：粘贴面板给出的参数'
-    echo '  在 Komari 面板的「服务器 → 添加 → 命令行安装」里复制那一整行，'
-    echo '  或者只粘贴参数部分，例如：'
-    echo '    --endpoint https://panel.example.com --token abcdef123456'
-    echo
-    printf '粘贴后回车（直接回车取消）：'
-    local line=''
-    IFS= read -r line || true
-    if [[ -z ${line//[[:space:]]/} ]]; then
-        echo '已取消：没有粘贴内容。agent 已安装但未配置。'
-        return 3
-    fi
+    local line text=''
+    while IFS= read -r line; do
+        [[ $line == . ]] && break
+        [[ -z $line && -z $text ]] && break      # 直接回车 = 取消
+        text+="$line"$'\n'
+    done
+    [[ -n ${text//[[:space:]]/} ]] || { echo '已取消：没有粘贴内容。'; return 3; }
 
-    local parsed ep tok
-    if ! parsed=$(parse_args "$line"); then
-        echo '无法从粘贴内容识别 --endpoint 与 --token。' >&2
-        echo '只接受这两个参数；未执行你粘贴的原始命令。' >&2
+    local parsed url args
+    if ! parsed=$(parse_panel "$text"); then
+        echo '无法识别这段内容。' >&2
+        echo '只接受官方安装脚本（raw.githubusercontent.com/komari-monitor/komari-agent/.../install.sh）' >&2
+        echo '加一条 bash -s -- 形式的命令，或只粘贴以 - 开头的参数；未执行任何东西。' >&2
         return 2
     fi
-    ep=$(sed -n 1p <<<"$parsed")
-    tok=$(sed -n 2p <<<"$parsed")
-    echo "已提取：endpoint=$ep，token 长度 ${#tok}"
+    url=$(sed -n 1p <<<"$parsed")
+    args=$(sed -n 2p <<<"$parsed")
 
-    echo '第 3 步：生成服务并启动'
-    write_unit "$ep" "$tok"
-    if ! systemctl enable --now "$UNIT"; then
-        conn_die "启动 $UNIT 失败"
+    echo '第 2 步：核对将要执行的内容'
+    echo "  安装脚本：$url"
+    echo "  参数：${args:-(无)}"
+    printf '确认执行？[y/N] '
+    read -r a || exit 0
+    [[ ${a,,} == y ]] || { echo '已取消；未做任何修改。'; return 3; }
+
+    local tmp
+    tmp=$(mktemp) || conn_die '无法创建临时文件'
+    # shellcheck disable=SC2068
+    trap "rm -f -- '$tmp'" EXIT
+    fetch_installer "$url" "$tmp"
+
+    echo '第 3 步：执行官方安装脚本（带你的全部参数）'
+    # 参数已经过白名单校验，逐词传参，不经过 shell 解释。
+    local -a argv=()
+    read -r -a argv <<<"$args"
+    if ! bash "$tmp" "${argv[@]}"; then
+        conn_die '安装脚本执行失败；请检查上面的输出'
     fi
-    sleep 1
+
+    echo '第 4 步：校验服务'
     if ! systemctl is-active --quiet "$UNIT"; then
-        echo '服务未处于 active，最近日志：' >&2
-        journalctl -u "$UNIT" -n 10 --no-pager 2>/dev/null >&2 || true
+        echo "服务 $UNIT 未处于 active，最近日志：" >&2
+        journalctl -u "$UNIT" -n 15 --no-pager 2>/dev/null >&2 || true
         return 1
     fi
     echo
-    echo '完成：komari-agent 已运行。'
+    echo '完成：komari-agent 已按你粘贴的配置运行。'
     echo "  服务：$UNIT（active）"
     echo '  查看：bash conn/komari.sh --status'
 }

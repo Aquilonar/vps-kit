@@ -21,7 +21,7 @@ bash base/preflight.sh       # 环境预检，告诉你哪些功能在这台机�
 | 模块 | 你要准备的 | 脚本做什么 |
 |---|---|---|
 | `conn/warp.sh` | Cloudflare Zero Trust 的 `cloudflared service install <token>` 那一行 | 从官方 apt 源装 cloudflared，只提取 token，用它自己执行 `cloudflared service install` |
-| `conn/komari.sh` | 面板给的 `--endpoint <地址> --token <值>`（整条安装命令也行） | 从 GitHub Release 装 agent，只提取这两个参数，生成 systemd 单元 |
+| `conn/komari.sh` | 面板「添加服务器」里那**一整条**命令（含 `-e`/`-t` 以及 `--interval`、`--disable-web-ssh`、`--install-version` 等） | 只接受 `raw.githubusercontent.com/komari-monitor/komari-agent/.../install.sh`，自己下载该脚本并以**你的全部参数**执行，所以间隔/禁用项/版本都按你的配置生效；非官方来源、缺 token、含 `;`/`&&` 一律拒绝 |
 | `conn/frp.sh` | 你的 `frpc.toml` 内容 | 从 GitHub Release 装 frpc，校验是合法 toml 且有 `serverAddr`，写入 `/etc/frp/frpc.toml` |
 | `conn/ts.sh` | 不需要（官方源直接装）；登录时点它打印的链接 | 从官方源装 tailscale，`--status/--up/--down` 管理 |
 
