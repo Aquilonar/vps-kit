@@ -1134,8 +1134,8 @@ class EntryTests(unittest.TestCase):
             env=dict(PATH=str(virt.parent)+":/usr/bin:/bin",CALLS=str(calls))
             scenarios = (
                 ("main.sh",["--apply"],"5\n2\nq\nq\n",[]),
-                ("main.sh",["--recommended","--apply"],"n\n"*15 + "y\n" + "n\n"*6,["f2b:"]),
-                ("flow/recommended.sh",["--apply"],"n\n"*15 + "y\n" + "n\n"*6,["f2b:"]),
+                ("main.sh",["--recommended","--apply"],"n\n"*15 + "y\n" + "n\n"*9,["f2b:"]),
+                ("flow/recommended.sh",["--apply"],"n\n"*15 + "y\n" + "n\n"*9,["f2b:"]),
             )
             for entry,args,replies,record in scenarios:
                 with self.subTest(entry=entry,args=args):

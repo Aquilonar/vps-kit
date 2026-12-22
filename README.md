@@ -23,6 +23,7 @@ bash stor/swap.sh --size-mib 768    # 仅预演
 |stor/tuning.sh|仅调整并验证运行时 swappiness，不覆盖持久设置。|
 |net/dns.sh|systemd-resolved 链路级严格 DoT（IP#证书名），不提供 DoH。读回配置不是证书或联网测试。|
 |net/tcp.sh|直接控制台、非默认路由接口的 MTU 1280–1500；或客户端 TFO 0/1。拒绝不确定拓扑，无持久化。|
+|base/preflight.sh|**环境预检**：只读汇总系统/虚拟化/网络/磁盘，并给出 BBR、BBRv3、ZRAM 的可用性结论。容器（LXC/Docker）会被识别，BBRv3 在容器内的菜单项置灰。|
 |net/bbr.sh|**BBR（内核自带）**：只切本次运行，读回并失败回滚；不加载模块、不持久化、不换内核，也不把算法名当成 BBRv3 版本证明。内核不支持 bbr 时明确拒绝并提示改用 `net/bbr3.sh`。|
 |net/bbr3.sh|**BBRv3（XanMod LTS）**：从 `deb.xanmod.org` 安装 `linux-xanmod-lts-<x64vN>` 元包并持久化 `fq`+`bbr`。固定源、固定 keyring 并校验指纹 `D38D…E623`，按 CPU 特性选最低可用 x86-64 级别，不卸载旧内核，不自动重启（只问一次，默认稍后）。`--rollback` 只删元包与本工具的 sysctl 文件，不删具体内核包。|
 |两个 BBR 入口的关系|原生支持就走 `net/bbr.sh`（不动内核）；不支持时它会拒绝并指向 `net/bbr3.sh`。BBRv3 变更内核，风险高，已列入实机未验证。|
@@ -35,10 +36,13 @@ bash stor/swap.sh --size-mib 768    # 仅预演
 |run/node.sh|从已配置发行版来源安装 nodejs、运行版本检查；不是 NVM。|
 |run/py.sh|以普通用户新建 .vpskit-venv，不含 pip；root 菜单选择目标用户后降权进入其 home 创建。|
 |run/docker.sh|需同时有 docker.io 和 docker-compose-v2 发行版候选，验证本地 daemon 和 compose 子命令。不接受 v1 替代，可二次确认新建 bridge 网络，不接管已有网络或自动指定网段。Debian 12 如无 v2 候选将拒绝安装。|
-|conn/ts.sh、frp.sh、komari.sh、warp.sh|阻塞：分别需要授权/可信来源、固定发行物、探针端凭据、WARP 或 Tunnel 产品选择。均不执行粘贴命令。|
-|clean/cache.sh、logs.sh|预览并确认 APT clean 或 7 天归档 journal 回收，不 autoremove、不截断活动日志或递归删临时目录。|
-|clean/snap.sh|默认 dry-run 只读列出 snap 清单及 `var/snap/`、`root/snap/`、`~/snap/` 数据路径；`--apply` 必须能从 `/dev/tty` 逐项确认（无 TTY 直接拒绝，退出 2；确认 120 秒无输入按取消），确认项只记入“待卸载计划”。不执行 `snap remove`/`purge`，不删任何数据；清单不可解析、无法确认 Debian/Ubuntu 系，或存在 snapd 残留却缺 `snap` 命令时一律取消。|
-|summary.sh|只读系统、磁盘、内存、网络、监听与 SSH 摘要；不访问 Docker 远程上下文。|
+|conn/ts.sh|**Tailscale**：从 `pkgs.tailscale.com` 官方源安装，固定 keyring 指纹 `2596…5868`。`--status/--up/--down` 分别查看状态、登录、断开。不改 sshd、不改防火墙。|
+|conn/warp.sh、frp.sh、komari.sh|**固定产物**：需要 `/etc/vps-kit/conn/<name>.conf` 提供 VERSION/URL/SHA256，下载后必须摘要匹配才安装；无配置一律拒绝，不接受 latest 或无摘要资产。|
+|conn 安装器（lib/conn.sh）|两种模式共用：apt 官方源（源/keyring/指纹固定）与固定产物（摘要校验）。都不执行远程脚本。|
+|clean/cache.sh|预览并确认 APT clean；不 autoremove、不递归删临时目录。|
+|clean/logs.sh|`--vacuum --time 7d` / `--vacuum --size 100M` 回收旧 journal；**`--truncate` 只截断 `State: ARCHIVED` 的归档文件**，活动日志（ONLINE）绝不触碰。无 TTY 不执行（退出 3）。|
+|clean/snap.sh|默认 dry-run 只读列出 snap 清单及 `var/snap/`、`root/snap/`、`~/snap/` 数据路径。`--apply` 只生成计划；**`--remove` 才真正卸载**：逐项确认 + 末次确认后执行 `snap remove`（不带 `--purge`），随后用 `snap list` 读回确认已消失。不删除任何用户数据目录；无 TTY 直接拒绝（退出 2）。|
+|summary.sh|只读系统、磁盘、内存、网络、监听与 SSH 摘要；末尾给出**登录命令**（用 sshd 实际端口 + 本机地址 + 有公钥的用户），装了 `qrencode` 还会打印二维码。不探测公网 IP 或远程服务。|
 
 **推荐流程不等于菜单全覆盖。** `bash main.sh --recommended` 只包含上表中标记为可调度的子集；`hard/crowdsec.sh`、`clean/snap.sh`、`summary.sh` 以及手动实验入口不在推荐流程里，需要另走菜单或直接调用。推荐流程带 `KVM_ONLY` 的项在容器中跳过，SSH 认证项只显示说明、从不调度。
 
@@ -87,7 +91,10 @@ bash stor/swap.sh --size-mib 768    # 仅预演
 
 **失败记账不靠变量。** `tests/port.sh` 的 `bad()` 把失败条目追加到文件（`$t/fails.log`）而不是置变量，总结行只按该文件的条目数判定；变量在子 shell 里会静默丢失（把一段断言改成 `… | while read -r line; do eq …; done` 就会丢），文件追加不受影响。记录器本身也有自检：主 shell 与子 shell 各注入一条 `bad` 都必须落盘，探针随后回滚。因此“输出里出现 `FAIL` 文本”不作为通过/失败依据——判定只读记录文件。
 
-**离线验收基线。** 离线验收通过的基线是快照 MANIFEST `5d5f8166…f930`（56 文件；两态 `offline` rc=0、skips=0；当时 `ssh_auth` 52 项；port/conn/ufw/snap 四套件）。**产品代码自该基线起未变**：hard/port.sh `c734edbc`、hard/ufw.sh `b8e5ba4c`、clean/snap.sh `1be9d23e`、lib/ssh_auth.py `0dcbd105`、lib/ssh_guard.py `35012671`、lib/ssh_evidence.py `55002252`、lib/mirror.py `79a5c4e0`、main.sh `aeb7aef2`、flow/recommended.sh `697a13fb`、hard/auth.sh `1be70590`、conn/ts.sh `b8e26814`。
+**离线验收基线。** 最后一次完整离线验收通过的基线是快照 MANIFEST `5d5f8166…f930`（56 文件；两态 `offline` rc=0、skips=0）。**其后功能与优化批次已修改产品代码**，因此该基线的“产品代码未变”已不再成立；当前代码需重新验收后才可引用新的基线。
+
+当前关键文件哈希（仅供追踪，不构成验收结论）：
+`hard/port.sh` 6a585592、`hard/ufw.sh` 29825cf1、`clean/snap.sh` 2f9611a7、`lib/ssh_auth.py` 0dcbd105、`lib/ssh_guard.py` 35012671、`lib/ssh_evidence.py` 55002252、`lib/mirror.py` cc7516d6、`main.sh` e88b05ab、`flow/recommended.sh` a1418a88、`hard/auth.sh` 1be70590、`conn/ts.sh` d9266df3、`base/preflight.sh` 09e9ea9b、`base/pkgs.sh` 657d5fb1、`net/bbr.sh` e15cc4bd、`net/bbr3.sh` 6be6399b、`lib/bbr3.py` 552a02a4、`lib/conn.sh` 8f5353b0、`lib/reboot.sh` c21378dc、`lib/hint.sh` 1fd1a147、`id/key.sh` dcb38797、`clean/logs.sh` abd74964、`summary.sh` 4c28dd3f。
 
 **测试与文档加固（第三至第五轮）。**
 - 降权目标改为常量，按 `/proc/self/status` 校验 `Uid:`/`Gid:` 四值全为 65534，`Groups:` 不得含 root 组 gid 0（由 `drop_exec` 派生的标记态额外要求为空）；`--as-65534` 仅作已降权标记；

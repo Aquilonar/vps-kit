@@ -61,12 +61,12 @@ RUN_SUB|安装及检查 Docker 和 Compose v2|run/docker.sh|script|ALL
 RUN_SUB|安装发行版 Node.js（非 NVM）|run/node.sh|script|ALL
 RUN_SUB|创建独立 Python3 venv（不下载包）|run/py.sh|script|ALL
 
-CONN_SUB|Tailscale 组网安装|conn/ts.sh|script|ALL
-CONN_SUB|Cloudflare Warp 代理|conn/warp.sh|script|KVM_ONLY
-CONN_SUB|Frp 穿透客户端|conn/frp.sh|script|ALL
-CONN_SUB|Komari 探针客户端|conn/komari.sh|script|ALL
+CONN_SUB|Tailscale 组网（官方源）|conn/ts.sh|script|ALL
+CONN_SUB|Cloudflare cloudflared（固定产物）|conn/warp.sh|script|KVM_ONLY
+CONN_SUB|Frp 穿透客户端（固定产物）|conn/frp.sh|script|ALL
+CONN_SUB|Komari 探针客户端（固定产物）|conn/komari.sh|script|ALL
 
-CLEAN_SUB|查看已安装 Snap（不卸载）|clean/snap.sh|script|ALL
+CLEAN_SUB|查看/卸载已安装 Snap|clean/snap.sh|script|ALL
 CLEAN_SUB|清理系统包缓存|clean/cache.sh|script|ALL
 CLEAN_SUB|归档 journal 清理|clean/logs.sh|script|ALL
 "
@@ -74,7 +74,7 @@ CLEAN_SUB|归档 journal 清理|clean/logs.sh|script|ALL
 warn() { printf '%s\n' "$*" >&2; }
 # Resolve only regular files in this checkout; reject symlinked modules/directories.
 blocked() {
-    case $1 in hard/port.sh|hard/ufw.sh|conn/*.sh) return 0 ;; *) return 1 ;; esac
+    case $1 in hard/port.sh|hard/ufw.sh) return 0 ;; *) return 1 ;; esac
 }
 local_file() {
     local f="$ROOT/$1"
@@ -85,9 +85,29 @@ flow=$(local_file flow/recommended.sh)
 if $snapshot; then exec bash "$(local_file summary.sh)"; fi
 IS_LXC=false
 VIRT=unknown
+# 预检：容器环境直接置灰内核/BBR 类模块（这些在 LXC/Docker 里不可能成立）。
+detect_virt() {
+    if command -v systemd-detect-virt >/dev/null 2>&1; then
+        VIRT=$(systemd-detect-virt 2>/dev/null) || VIRT=unknown
+        [[ -z $VIRT ]] && VIRT=unknown
+    fi
+    if [[ -e /.dockerenv || -e /run/.containerenv ]] && [[ $VIRT == unknown || $VIRT == none ]]; then
+        VIRT=container
+    fi
+    case $VIRT in kvm|qemu|none|unknown) IS_LXC=false ;; *) IS_LXC=true ;; esac
+}
+# 容器内不可用的模块（与 base/preflight.sh 的结论保持一致）。
+container_blocked() {
+    $IS_LXC || return 1
+    case $1 in net/bbr3.sh) return 0 ;; *) return 1 ;; esac
+}
 run_module() {
     local file
     if [[ $1 == hard/auth.sh ]]; then ssh_auth_notice; return 0; fi
+    if container_blocked "$1"; then
+        warn "跳过：$1 在容器内（$VIRT）不可用；未更改系统。"
+        return 2
+    fi
     file=$(local_file "$1") || return 1
     case "$1" in
         run/py.sh|id/key.sh)
@@ -105,6 +125,9 @@ run_module() {
             if ((EUID!=0)); then warn "$1 需要 root"; return 2; fi ;;
     esac
     case "$1" in
+        net/bbr3.sh) bash "$file" --apply ;;
+        conn/ts.sh) bash "$file" --apply ;;
+        clean/snap.sh) bash "$file" --remove ;;
         stor/swap.sh) bash "$file" --apply ;;
         *) bash "$file" ;;
     esac
@@ -124,11 +147,8 @@ if $DRY_RUN; then
     exit 0
 fi
 [[ -t 0 ]] || { warn '无 TTY，不执行。'; exit 3; }
+detect_virt
 # Individual modules enforce the privilege level they need.
-if command -v systemd-detect-virt >/dev/null; then
-    VIRT=$(systemd-detect-virt || true)
-fi
-case $VIRT in kvm|qemu) ;; *) IS_LXC=true ;; esac
 
 menu() {
     local tag=$1 row name target type limit opt
@@ -139,6 +159,7 @@ menu() {
         for row in "${!rows[@]}"; do
             IFS='|' read -r _ name target _ <<<"${rows[row]}"
             blocked "$target" && name+=" [阻塞：可查看原因]"
+            container_blocked "$target" && name+=" [容器内不可用]"
             printf '%d. %s\n' "$((row+1))" "$name"
         done
         echo 'r 推荐流程 / q 返回'
@@ -152,4 +173,25 @@ menu() {
         else run_module "$target" || warn "未完成：$name（返回菜单）"; fi
     done
 }
-if $recommended; then recommended_main; else menu MAIN; fi
+# 退出时检查本次运行是否改过 BBR/拥塞控制；改过就提示一次重启（与 BBRv3 的提示一致）。
+# 只比较“本次会话开始时”和“退出时”的值，不去推断历史状态。
+CC_KEY=net.ipv4.tcp_congestion_control
+cc_at_start=$(sysctl -n "$CC_KEY" 2>/dev/null || true)
+reboot_prompted=false
+
+check_bbr_changed() {
+    local now
+    [[ -n $cc_at_start ]] || return 0
+    now=$(sysctl -n "$CC_KEY" 2>/dev/null || true)
+    [[ -n $now && $now != "$cc_at_start" ]] || return 0
+    $reboot_prompted && return 0
+    printf '\n注意：本次会话把拥塞控制从 %s 改成了 %s。\n' "$cc_at_start" "$now" >&2
+    printf '如果这是运行时切换，重启后会恢复内核默认值；如需持久生效请使用 BBRv3。\n' >&2
+    source "$ROOT/lib/reboot.sh"
+    offer_reboot
+    reboot_prompted=true
+}
+
+if $recommended; then recommended_main || true; else menu MAIN || true; fi
+check_bbr_changed
+exit 0

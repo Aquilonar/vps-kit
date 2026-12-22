@@ -36,7 +36,13 @@ cat >"$t/bin/snap" <<'MOCK'
 #!/bin/sh
 echo "$*" >>"$SNAP_LOG"
 case "$1" in
-    list) printf '%s' "$SNAP_LIST_OUTPUT" ;;
+    list) cat "$SNAP_LIST_FILE" ;;
+    remove)
+        printf '%s\n' "$2" >>"$SNAP_REMOVED"
+        # 卸载后从清单里消失（保持表头）
+        { head -n 1 "$SNAP_LIST_FILE"; grep -v "^$2  " "$SNAP_LIST_FILE" | tail -n +2; } >"$SNAP_LIST_FILE.new"
+        mv "$SNAP_LIST_FILE.new" "$SNAP_LIST_FILE"
+        ;;
     *) echo "forbidden snap call: $*" >&2; exit 99 ;;
 esac
 MOCK
@@ -44,9 +50,11 @@ for c in apt-get apt systemctl nft iptables ufw snap-confine; do
     printf '#!/bin/sh\nprintf "%%s\\n" "%s" >>"$FORBIDDEN"\nexit 90\n' "$c" >"$t/bin/$c"
 done
 chmod +x "$t/bin/"*
+export SNAP_LIST_FILE="$t/list" SNAP_REMOVED="$t/removed"
+: >"$t/removed"
 
 # 每次运行前的公共准备：清空日志/哨兵并拒绝任何禁止命令被调用。
-_before() { : >"$t/snap.log"; rm -f "$t/forbidden" "$t/out"; }
+_before() { : >"$t/snap.log"; rm -f "$t/forbidden" "$t/out"; : >"$t/removed"; }
 _after() {
     [[ ! -e $t/forbidden ]] || { echo '触发禁止命令:' >&2; cat "$t/forbidden" >&2; exit 1; }
 }
@@ -55,6 +63,7 @@ _after() {
 run() {
     local r=$1 out=$2; shift 2
     _before
+    printf '%s' "$out" >"$t/list"
     local rc=0
     SNAP_ROOT="$r" SNAP_LIST_OUTPUT="$out" SNAP_LOG="$t/snap.log" FORBIDDEN="$t/forbidden" \
         PATH="$t/bin:$PATH" bash "$root/clean/snap.sh" "$@" </dev/null >"$t/out" 2>&1 || rc=$?
@@ -66,6 +75,7 @@ run() {
 apply_notty() {
     local r=$1 out=$2
     _before
+    printf '%s' "$out" >"$t/list"
     local rc=0
     SNAP_ROOT="$r" SNAP_LIST_OUTPUT="$out" SNAP_LOG="$t/snap.log" FORBIDDEN="$t/forbidden" \
         PATH="$t/bin:$PATH" setsid -w bash "$root/clean/snap.sh" --apply </dev/null >"$t/out" 2>&1 || rc=$?
@@ -78,11 +88,28 @@ apply_notty() {
 apply_tty() {
     local r=$1 out=$2 input=$3 wait=${4:-120}
     _before
+    printf '%s' "$out" >"$t/list"
     local rc=0
     # `timeout 30` turns a pty that never answers into rc 124 instead of a hang.
     printf '%b' "$input" | SNAP_CONFIRM_SECONDS="$wait" SNAP_ROOT="$r" SNAP_LIST_OUTPUT="$out" \
+        SNAP_LIST_FILE="$t/list" SNAP_REMOVED="$t/removed" \
         SNAP_LOG="$t/snap.log" FORBIDDEN="$t/forbidden" \
         PATH="$t/bin:$PATH" timeout 30 script -qec "bash '$root/clean/snap.sh' --apply" /dev/null >"$t/out" 2>&1 || rc=$?
+    _after
+    return $rc
+}
+
+# remove_tty <fixture-root> <snap-list-output> <input> [confirm-seconds]
+# 与 apply_tty 相同，只是调用 --remove。
+remove_tty() {
+    local r=$1 out=$2 input=$3 wait=${4:-120}
+    _before
+    printf '%s' "$out" >"$t/list"
+    local rc=0
+    printf '%b' "$input" | SNAP_CONFIRM_SECONDS="$wait" SNAP_ROOT="$r" SNAP_LIST_OUTPUT="$out" \
+        SNAP_LIST_FILE="$t/list" SNAP_REMOVED="$t/removed" \
+        SNAP_LOG="$t/snap.log" FORBIDDEN="$t/forbidden" \
+        PATH="$t/bin:$PATH" timeout 30 script -qec "bash '$root/clean/snap.sh' --remove" /dev/null >"$t/out" 2>&1 || rc=$?
     _after
     return $rc
 }
@@ -91,7 +118,7 @@ apply_tty() {
 check_snap_only_list() {
     local line n=0
     while IFS= read -r line; do
-        [[ $line == list ]] || { echo "snap 调用异常: $line" >&2; exit 1; }
+        [[ $line == list || $line == remove* ]] || { echo "snap 调用异常: $line" >&2; exit 1; }
         n=$((n + 1))
     done <"$t/snap.log"
     ((n == 1)) || { echo "snap 调用次数异常: $n" >&2; exit 1; }
@@ -181,6 +208,47 @@ apply_tty "$fx" "$HDR" 'y\n' && { echo '空清单 apply 应阻断'; exit 1; } ||
 expect_rc '6) 空清单 apply' "$rc" 2
 grep -q '未执行任何卸载' "$t/out"
 check_snap_only_list
+
+# 6b) --remove 无 TTY 必须 fail-closed：不调用 remove、不改清单。
+settings_before=$(cat "$t/list" 2>/dev/null || true)
+_before
+rc=0
+SNAP_ROOT="$fx" SNAP_LIST_OUTPUT="$LIST" SNAP_LIST_FILE="$t/list" SNAP_REMOVED="$t/removed" \
+    SNAP_LOG="$t/snap.log" FORBIDDEN="$t/forbidden" PATH="$t/bin:$PATH" \
+    setsid -w bash "$root/clean/snap.sh" --remove </dev/null >"$t/out" 2>&1 || rc=$?
+expect_rc '6b) 无 TTY 的 --remove' "$rc" 2
+grep -q '/dev/tty' "$t/out"
+[[ ! -s $t/snap.log ]]
+[[ $(find "$fx" -type f | sort) == "$before" ]]
+
+# 6c) --remove + 只确认第一项 + 最后确认 y：只卸载 a1，其余保留，数据目录不删。
+printf '%s' "$LIST" >"$t/list"
+rc=0
+remove_tty "$fx" "$LIST" 'y\nn\nn\ny\n' || rc=$?
+expect_rc '6c) --remove 单项' "$rc" 0
+[[ $(cat "$t/removed") == "a1" ]]
+grep -q '已卸载 a1' "$t/out"
+# 数据目录仍在
+[[ -f "$fx/var/snap/a1/current/user-data" ]]
+[[ -f "$fx/home/alice/snap/a1/42/user-data" ]]
+
+# 6d) --remove + 逐项确认但最后取消：一个都不卸载。
+printf '%s' "$LIST" >"$t/list"
+: >"$t/removed"
+rc=0
+remove_tty "$fx" "$LIST" 'y\nn\nn\nn\n' || rc=$?
+expect_rc '6d) 末次确认取消' "$rc" 3
+[[ ! -s $t/removed ]]
+grep -q '已取消' "$t/out"
+
+# 6e) --remove 指定了不存在的项时仍以 snap list 读回为准（这里只验证不误报成功）。
+printf '%s' "$HDR" >"$t/list"
+: >"$t/removed"
+rc=0
+remove_tty "$fx" "$HDR" 'y\n' || rc=$?
+expect_rc '6e) 空清单 --remove' "$rc" 0
+grep -q '没有可卸载' "$t/out"
+[[ ! -s $t/removed ]]
 
 # 7) 环境不可识别 fail-closed。
 mkdir -p "$t/other/etc"; printf 'ID=alpine\n' >"$t/other/etc/os-release"

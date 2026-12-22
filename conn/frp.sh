@@ -1,49 +1,59 @@
 #!/usr/bin/env bash
+# 从运维审核过的固定产物安装（版本 + URL + SHA-256 全部固定）。默认只预演。
+# 没有 /etc/vps-kit/conn/<name>.conf 时一律拒绝；不接受 latest、不接受无摘要资产。
 set -euo pipefail
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+root=$(cd -- "$here/.." && pwd -P)
+source "$root/lib/conn.sh"
 
-CONN_PRODUCT='frp'
-CONN_TRUSTED_PREFIX='https://github.com/fatedier/frp/releases/download/'
-# The upstream project is identifiable, but no release asset is locked here.
-CONN_PINNED_VERSION=''
-CONN_PINNED_URL=''
-CONN_PINNED_SHA256=''
-CONN_BLOCK_REASON='阻塞：FRP 上游仓库可识别，但尚未审核固定版本、目标平台发行物及其 SHA-256；不接受 latest、安装脚本或无摘要资产。'
+NAME=frpc
+PREFIX=https://github.com/fatedier/frp/releases/download/
+DEST=/usr/local/bin/frpc
+CONF=$CONN_CONF_DIR/frpc.conf
 
-conn_validate_release_lock() {
-    [[ -n $CONN_TRUSTED_PREFIX && -n $CONN_PINNED_VERSION && -n $CONN_PINNED_URL && -n $CONN_PINNED_SHA256 ]] || return 1
-    [[ $CONN_PINNED_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+([._+-][A-Za-z0-9.-]+)?$ ]] || return 1
-    [[ $CONN_PINNED_URL == "$CONN_TRUSTED_PREFIX"* && $CONN_PINNED_URL == *"$CONN_PINNED_VERSION"* ]] || return 1
-    [[ $CONN_PINNED_URL =~ ^https://[A-Za-z0-9._/-]+$ ]] || return 1
-    [[ $CONN_PINNED_URL != *..* && $CONN_PINNED_URL != */latest/* ]] || return 1
-    [[ $CONN_PINNED_SHA256 =~ ^[[:xdigit:]]{64}$ ]] || return 1
+usage() {
+    printf '用法：bash %s [--dry-run | --apply]\n' "${BASH_SOURCE[0]}"
+    printf '  --dry-run  仅显示计划（默认）\n'
+    printf '  --apply    按 %s 下载、校验 SHA-256 并安装到 %s\n' "$CONF" "$DEST"
 }
 
-# 下载路径未实现：接入需先固定来源 + SHA-256 + 执行门，并重新验收。
-# 原先这里只构造 curl argv 而从不执行，属死代码，已删除；模块内不再含 curl 字面量。
-
-conn_verify_download() {
-    local file=${1-} result actual
-    conn_validate_release_lock || return 2
-    [[ -n $file && -f $file && ! -L $file ]] || return 2
-    result=$(/usr/bin/sha256sum -- "$file") || return 2
-    actual=${result%% *}
-    [[ $actual == "$CONN_PINNED_SHA256" ]]
+verify() {
+    [[ -x $DEST && -f $DEST && ! -L $DEST ]] || return 1
+    "$DEST" --version >/dev/null 2>&1
 }
 
-conn_main() {
-    case ${1-} in
-        ''|--dry-run) ;;
-        --help|-h) echo '用法：bash conn/frp.sh [--dry-run|--apply]（默认仅预演）'; return 0 ;;
-        --apply) echo '阻塞：该模块没有获准的安装/apply 路径；未下载、未安装、未更改系统。' >&2; return 2 ;;
-        *) echo '用法：bash conn/frp.sh [--dry-run|--apply]' >&2; return 2 ;;
+main() {
+    local mode=${1:---dry-run}
+    case $mode in
+        -h|--help) usage; return 0 ;;
+        '') mode=--dry-run ;;
     esac
-    echo "dry-run：$CONN_PRODUCT 安装路径仅在固定来源、版本与 SHA-256 全部审核后才可计划；当前不下载、不安装。"
-    if conn_validate_release_lock; then
-        printf '已锁定候选：%s %s %s（仅计划；下载未实现）\n' "$CONN_PRODUCT" "$CONN_PINNED_VERSION" "$CONN_PINNED_SHA256"
+    [[ $mode == --dry-run || $mode == --apply ]] || { usage >&2; return 2; }
+
+    if [[ $mode == --dry-run ]]; then
+        echo "dry-run：$NAME 安装计划"
+        echo "  配置：$CONF（VERSION / URL / SHA256）"
+        echo "  来源前缀：$PREFIX"
+        echo "  目标：$DEST"
+        if [[ -f $CONF ]]; then
+            echo "  当前配置：VERSION=$(conn_conf_get "$CONF" VERSION || echo '?')"
+        else
+            echo '  当前状态：未配置（需要运维填入固定版本与摘要后才会安装）'
+        fi
         return 0
     fi
-    echo "$CONN_BLOCK_REASON" >&2
-    return 2
+
+    (( EUID == 0 )) || conn_die '--apply 需要 root；未更改系统'
+    [[ -t 0 ]] || conn_die '无交互终端，不执行'
+    echo "$NAME 安装计划："
+    echo "  配置：$CONF"
+    echo "  目标：$DEST"
+    printf '确认执行？[y/N] '
+    read -r a || exit 0
+    [[ ${a,,} == y ]] || { echo '已取消；未做任何修改。'; exit 3; }
+
+    conn_pinned_install "$NAME" "$PREFIX" "$DEST" verify
+    echo "完成：$DEST（$(conn_conf_get "$CONF" VERSION || echo '?')）"
 }
 
-if [[ ${BASH_SOURCE[0]} == "$0" ]]; then conn_main "$@"; fi
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi

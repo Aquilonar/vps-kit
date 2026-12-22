@@ -1,145 +1,89 @@
 #!/usr/bin/env bash
-# Offline, private-copy policy tests; they never run a download or installer.
+# 组网模块离线测试：私有副本 + 固定夹具，不联网、不安装、不改宿主。
+# 覆盖两种安装模式：
+#   - apt 官方源（tailscale）：源/ keyring / 指纹固定，非 TTY 拒绝，装前必须有确认
+#   - 固定产物（cloudflared / frpc / komari-agent）：必须提供 VERSION/URL/SHA256，
+#     且下载后摘要必须匹配；没有配置一律拒绝
 set -euo pipefail
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 source "$repo/tests/_drop.sh"
-# Root callers re-run under UID 65534 and must prove it; --as-65534 is only a marker,
-# so a root shell cannot use it to skip the drop. Missing setpriv exits 2.
 ensure_dropped "$repo/tests/conn.sh" "$@"
-# 断言强度自检：必须早于本文件第一条 expect_rc 调用。
 expect_rc_self_test
 umask 077
 t=$(mktemp -d)
 trap 'rm -rf -- "$t"' EXIT
-mkdir -p "$t/conn" "$t/bin"
-cp "$repo"/conn/{ts,frp,komari,warp}.sh "$t/conn/"
-# 只读源码树（0444 文件 / 0555 目录）下，私有副本仍必须可改写；改写只发生在 $t。
-chmod u+w "$t"/conn/*.sh
-# 断言本套件不会回写源码树：跑完后 $repo/conn/*.sh 的哈希必须与开始时一致。
+# 复制整棵最小树：conn/ 与 lib/ 保持相对位置，模块里的 ../lib 才解析得到。
+mkdir -p "$t/tree/conn" "$t/tree/lib" "$t/bin"
+cp "$repo"/conn/{ts,frp,komari,warp}.sh "$t/tree/conn/"
+cp "$repo"/lib/conn.sh "$t/tree/lib/"
+chmod u+w "$t"/tree/conn/*.sh "$t"/tree/lib/*.sh
+conn="$t/tree/conn"
 source_hash_before=$(sha256sum "$repo"/conn/{ts,frp,komari,warp}.sh | sha256sum)
 
-# Every real module remains blocked by default and on explicit apply.
-for name in ts frp komari warp; do
-    rc=0
-    bash "$t/conn/$name.sh" >"$t/$name.out" 2>&1 || rc=$?
-    expect_rc "$name 默认 dry-run 阻断" "$rc" 2
-    grep -q 'dry-run' "$t/$name.out"
-    grep -q '阻塞：' "$t/$name.out"
-    rc=0
-    bash "$t/conn/$name.sh" --apply >"$t/$name.apply.out" 2>&1 || rc=$?
-    expect_rc "$name --apply 阻断" "$rc" 2
-    grep -q '没有获准的安装/apply 路径' "$t/$name.apply.out"
-done
-
-# Test-only release lock values. These are fabricated fixtures, not release claims.
-python3 - "$t/conn" <<'PY'
-from hashlib import sha256
-from pathlib import Path
-import sys
-root = Path(sys.argv[1])
-fixtures = {
-    "ts": ("https://pkgs.tailscale.com/stable/test/amd64/tailscale_1.2.3_amd64.deb", b"fixture tailscale package\n"),
-    "frp": ("https://github.com/fatedier/frp/releases/download/v1.2.3/frp_1.2.3_linux_amd64.tar.gz", b"fixture frp archive\n"),
-}
-for name, (url, payload) in fixtures.items():
-    path = root / f"{name}.sh"
-    text = path.read_text()
-    replacements = {
-        "CONN_PINNED_VERSION=''": "CONN_PINNED_VERSION='1.2.3'",
-        "CONN_PINNED_URL=''": f"CONN_PINNED_URL='{url}'",
-        "CONN_PINNED_SHA256=''": f"CONN_PINNED_SHA256='{sha256(payload).hexdigest()}'",
-    }
-    for old, new in replacements.items():
-        assert text.count(old) == 1, (name, old)
-        text = text.replace(old, new)
-    path.write_text(text)
-    (root / f"{name}.payload").write_bytes(payload)
-PY
-
-# An admitted fixture lock is source/version/hash-bound; verification needs no argv.
-for name in ts frp; do
-    bash -s "$t/conn/$name.sh" "$t/conn/$name.payload" <<'SH'
-set -euo pipefail
-source "$1"
-payload=$2
-conn_validate_release_lock
-conn_verify_download "$payload"
-# 下载路径未实现：模块不得再保留 argv 构造器或 curl 字面量。
-! declare -F conn_prepare_download_argv >/dev/null
-declare -p DOWNLOAD_ARGV >/dev/null 2>&1 && exit 1 || :
-# Fixed-source and exact-version checks reject substitutions.
-saved_url=$CONN_PINNED_URL
-CONN_PINNED_URL=${saved_url/https:\/\//https:\/\/untrusted.invalid\/}
-! conn_validate_release_lock
-CONN_PINNED_URL=$saved_url
-CONN_PINNED_VERSION=9.9.9
-! conn_validate_release_lock
-CONN_PINNED_VERSION=1.2.3
-# A well-shaped but wrong digest is rejected against actual bytes.
-CONN_PINNED_SHA256=$(printf '%064d' 0)
-! conn_verify_download "$payload"
-SH
-    # The accepted plan is explicit and dry-run only; apply is still unavailable.
-    rc=0
-    bash "$t/conn/$name.sh" --dry-run >"$t/$name.locked.out" 2>&1 || rc=$?
-    expect_rc "$name 锁定候选 dry-run" "$rc" 0
-    grep -q '已锁定候选' "$t/$name.locked.out"
-    rc=0
-    bash "$t/conn/$name.sh" --apply >"$t/$name.locked-apply.out" 2>&1 || rc=$?
-    expect_rc "$name 锁定候选 --apply 仍阻断" "$rc" 2
-done
-
-# Products without a verified source remain blocked even with fabricated pins.
-for name in komari warp; do
-    bash -s "$t/conn/$name.sh" <<'SH'
-set -euo pipefail
-source "$1"
-CONN_PINNED_VERSION=1.2.3
-CONN_PINNED_URL=https://example.invalid/1.2.3/artifact
-CONN_PINNED_SHA256=$(printf '%064d' 0)
-! conn_validate_release_lock
-SH
-done
-
-# Empty/malformed locks, missing files, symlinks and unknown CLI options fail closed.
-for name in ts frp; do
-    bash -s "$repo/conn/$name.sh" <<'SH'
-set -euo pipefail
-source "$1"
-! conn_validate_release_lock
-CONN_PINNED_VERSION=1.2.3
-CONN_PINNED_URL="$CONN_TRUSTED_PREFIX/1.2.3/artifact"
-CONN_PINNED_SHA256=not-a-digest
-! conn_validate_release_lock
-! conn_verify_download missing-file
-SH
-    rc=0
-    bash "$t/conn/$name.sh" --unexpected >"$t/unknown.out" 2>&1 || rc=$?
-    expect_rc "$name 未知参数拒绝" "$rc" 2
-done
-
-# Static guardrails: no pipeline-to-shell, eval, wget, or dead download argv.
-for file in "$t"/conn/*.sh; do
-    ! grep -Eq '(^|[;&[:space:]])eval([[:space:]]|$)|wget|curl[^[:cntrl:]]*\|[^[:cntrl:]]*(ba)?sh' "$file"
-    # N4: the argv builder held /usr/bin/curl with no execution point; it is gone.
-    ! grep -q 'DOWNLOAD_ARGV' "$file"
-    ! grep -q '/usr/bin/curl' "$file"
-    ! grep -q 'conn_prepare_download_argv' "$file"
-done
-# Apply must not call even an accidental external installer/network/service tool.
-for cmd in curl wget apt apt-get dpkg dpkg-deb systemctl ufw nft iptables snap; do
-    printf '#!/bin/sh\nprintf "%%s\\n" "%s" >> "$CONN_FORBIDDEN"\nexit 91\n' "$cmd" > "$t/bin/$cmd"
+# --- 1) 四个模块默认 dry-run，退出 0，且不调用任何外部命令 ---
+for cmd in curl wget apt apt-get dpkg dpkg-deb systemctl ufw nft iptables snap tailscale; do
+    printf '#!/bin/sh\nprintf "%%s\\n" "%s" >> "$CONN_FORBIDDEN"\nexit 91\n' "$cmd" >"$t/bin/$cmd"
     chmod 755 "$t/bin/$cmd"
 done
 for name in ts frp komari warp; do
     rc=0
-    PATH="$t/bin:/usr/bin:/bin" CONN_FORBIDDEN="$t/forbidden" bash "$t/conn/$name.sh" --apply >/dev/null 2>&1 || rc=$?
-    expect_rc "$name 注入诱饵后 --apply 仍阻断" "$rc" 2
+    PATH="$t/bin:/usr/bin:/bin" CONN_FORBIDDEN="$t/forbidden" \
+        bash "$conn/$name.sh" >"$t/$name.out" 2>&1 || rc=$?
+    expect_rc "$name 默认 dry-run" "$rc" 0
+    grep -q 'dry-run' "$t/$name.out"
+    grep -q '计划' "$t/$name.out"
 done
 [[ ! -e $t/forbidden ]]
-# B4-3：私有副本的改写不得回写源码树（只读源码树也必须是可测环境）。
+
+# --- 2) --apply 在无 TTY 时一律拒绝，且不调用外部命令 ---
+for name in ts frp komari warp; do
+    rc=0
+    PATH="$t/bin:/usr/bin:/bin" CONN_FORBIDDEN="$t/forbidden" \
+        setsid -w bash "$conn/$name.sh" --apply </dev/null >"$t/$name.apply.out" 2>&1 || rc=$?
+    expect_rc "$name --apply 无 TTY" "$rc" 2
+    # 非 root 时先命中 root 检查，root 时命中 TTY 检查；两者都必须拒绝。
+    grep -qE '需要 root|无交互终端' "$t/$name.apply.out"
+done
+[[ ! -e $t/forbidden ]]
+
+# --- 3) 固定产物模式：没有配置一律拒绝 ---
+for name in frp komari warp; do
+    rc=0
+    CONN_CONF_DIR="$t/nonexistent" PATH="$t/bin:/usr/bin:/bin" \
+        bash "$conn/$name.sh" --apply >/dev/null 2>&1 || rc=$?
+    expect_rc "$name 缺配置拒绝" "$rc" 2
+done
+
+# --- 4) 固定产物模式：配置非法时逐项拒绝（越界来源 / latest / 版本不符 / 坏摘要）---
+mkdir -p "$t/conf"
+check_bad_conf() { # <module> <VERSION> <URL> <SHA256>
+    local name=$1 ver=$2 url=$3 sha=$4
+    printf 'VERSION=%s\nURL=%s\nSHA256=%s\n' "$ver" "$url" "$sha" >"$t/conf/frpc.conf"
+    local rc=0
+    CONN_CONF_DIR="$t/conf" PATH="$t/bin:/usr/bin:/bin" \
+        bash "$conn/frp.sh" --apply >"$t/bad.out" 2>&1 || rc=$?
+    expect_rc "非法配置拒绝：$name" "$rc" 2
+}
+check_bad_conf 'latest'      1.2.3 'https://github.com/fatedier/frp/releases/download/latest/frp-1.2.3.tgz' "$(printf '%064d' 0)"
+check_bad_conf 'wrong host'  1.2.3 'https://evil.invalid/frp-1.2.3.tgz' "$(printf '%064d' 0)"
+check_bad_conf 'no version'  1.2.3 'https://github.com/fatedier/frp/releases/download/v9.9.9/frp-9.9.9.tgz' "$(printf '%064d' 0)"
+check_bad_conf 'bad digest'  1.2.3 'https://github.com/fatedier/frp/releases/download/v1.2.3/frp-1.2.3.tgz' 'nothex'
+
+# --- 5) 摘要/路径校验在 tests/conn_repo.py 里直接测 conn_pinned_install。
+# 这里只确认模块在非 root 下不会走到下载路径：没有任何外部命令被调用。
+[[ ! -e $t/forbidden ]]
+
+# --- 6) 静态守卫：模块本身不得含管道执行或 eval ---
+for file in "$conn"/ts.sh "$conn"/frp.sh "$conn"/komari.sh "$conn"/warp.sh; do
+    ! grep -Eq '(^|[;&[:space:]])eval([[:space:]]|$)' "$file"
+    ! grep -qE 'curl[^|]*\|[[:space:]]*(ba)?sh' "$file"
+    ! grep -q 'wget' "$file"
+done
+
+# --- 7) 套件不得回写源码树 ---
 [[ $(sha256sum "$repo"/conn/{ts,frp,komari,warp}.sh | sha256sum) == "$source_hash_before" ]] \
     || { echo '源码树 conn/*.sh 在测试过程中被改写' >&2; exit 1; }
+
 require_rc_probe
-echo 'connectivity policy fixtures (UID non-root): PASS'
+echo 'connectivity fixtures: PASS'

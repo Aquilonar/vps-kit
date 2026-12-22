@@ -79,6 +79,7 @@ timeout 300 bash tests/modules.sh
 timeout 300 bash tests/packages.sh
 timeout 300 python3 -IB tests/mirror.py
 timeout 300 python3 -IB tests/bbr3.py
+timeout 300 python3 -IB tests/conn_repo.py
 timeout 300 python3 -IB tests/archive.py
 
 source stor/swap.sh

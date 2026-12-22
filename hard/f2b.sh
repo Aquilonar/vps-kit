@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 source "$(dirname -- "$0")/../lib/packages.sh"
+source "$(dirname -- "$0")/../lib/hint.sh"
 [[ -t 0 ]] || exit 3
 [[ $(tty) =~ ^/dev/(console|tty[0-9]+|ttyS[0-9]+|ttyAMA[0-9]+|hvc[0-9]+)$ ]] || { echo "需要直接救援控制台" >&2; exit 2; }
 read -r -p '仅从独立救援控制台执行；确认可恢复本机防火墙？输入 CONSOLE：' answer
 [[ $answer == CONSOLE && -z ${SSH_CONNECTION:-}${SSH_TTY:-}${SSH_CLIENT:-} ]] || exit 3
+keep_terminal_notice 'Fail2ban 会启用 sshd jail'
 install_distro_packages fail2ban
 fail2ban-client -t
 systemctl start fail2ban
 systemctl is-active --quiet fail2ban
 fail2ban-client ping
 fail2ban-client status sshd || { echo '服务可用，但 sshd jail 未验证；未覆盖已有 jail。' >&2; exit 1; }
+keep_terminal_confirm 'Fail2ban 配置' || true

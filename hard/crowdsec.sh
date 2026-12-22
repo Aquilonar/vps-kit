@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 source "$(dirname -- "${BASH_SOURCE[0]}")/../lib/packages.sh"
+source "$(dirname -- "${BASH_SOURCE[0]}")/../lib/hint.sh"
 verify_crowdsec() {
     systemctl start crowdsec || return 1
     systemctl is-active --quiet crowdsec || return 1
@@ -15,6 +16,8 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     command -v iptables >/dev/null || { echo '仅支持 iptables bouncer' >&2; exit 2; }
     read -r -p '确认有带外恢复通道，选择引擎 + iptables bouncer？输入 CONSOLE：' answer
     [[ $answer == CONSOLE ]] || exit 3
+    keep_terminal_notice 'CrowdSec 会安装并启用 iptables bouncer'
     install_distro_packages crowdsec crowdsec-firewall-bouncer-iptables
     verify_crowdsec
+    keep_terminal_confirm 'CrowdSec 配置' || true
 fi

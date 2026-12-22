@@ -11,10 +11,11 @@ CONFIRM_SECONDS=${SNAP_CONFIRM_SECONDS:-120}
 (( CONFIRM_SECONDS <= 600 )) || CONFIRM_SECONDS=120
 
 usage() {
-    printf '%s\n' '用法: bash clean/snap.sh [--dry-run | --apply]'
+    printf '%s\n' '用法: bash clean/snap.sh [--dry-run | --apply | --remove]'
     printf '%s\n' '默认 dry-run：只读列出已安装 snap 及用户数据目录，不做任何修改。'
-    printf '%s\n' '--apply：逐项确认生成待卸载计划（仅记录）；需要可交互终端确认，'
-    printf '%s\n' '         真实卸载/purge 被阻断，数据默认保留。'
+    printf '%s\n' '--apply：逐项确认生成待卸载计划（仅记录，不执行卸载）。'
+    printf '%s\n' '--remove：逐项确认后执行 snap remove（不带 --purge，由 snapd 先做快照）；'
+    printf '%s\n' '          需要可交互终端；不删除任何用户数据目录。'
 }
 
 die() {
@@ -63,11 +64,12 @@ snap_data_paths() {
 snap_main() {
     [[ $# -ge 1 ]] || { usage >&2; return 2; }
     local root=$1; shift
-    local apply=false
+    local apply=false remove=false
     while (($#)); do
         case $1 in
-            --dry-run) apply=false ;;
-            --apply) apply=true ;;
+            --dry-run) apply=false; remove=false ;;
+            --apply) apply=true; remove=false ;;
+            --remove) apply=false; remove=true ;;
             -h|--help) usage; return 0 ;;
             *) usage >&2; return 2 ;;
         esac
@@ -76,9 +78,9 @@ snap_main() {
 
     # --apply 的逐项确认必须来自真正的交互终端；拿不到终端就 fail-closed，
     # 绝不从可能被重定向/被清单流占用的 stdin 猜测用户意图。
-    if $apply; then
+    if $apply || $remove; then
         if ! (: </dev/tty) 2>/dev/null; then
-            die '--apply 需要可交互终端进行逐项确认（/dev/tty 不可用）；已取消，未做任何修改。'
+            die '--apply/--remove 需要可交互终端进行逐项确认（/dev/tty 不可用）；已取消，未做任何修改。'
         fi
         exec 9</dev/tty
     fi
@@ -115,8 +117,9 @@ snap_main() {
     echo 'Snap 清单（只读；默认保留所有 snap 及其数据，不执行卸载/purge）：'
     if [[ -z $parsed ]]; then
         echo '未发现已安装的 snap；未做任何修改。'
+        $remove && { echo '没有可卸载的 snap。'; return 0; }
         if $apply; then
-            echo '未执行任何卸载：真实 snap 卸载/purge 缺少备份与数据保留策略，已阻断。'
+            echo '未执行任何卸载：--apply 只生成计划。'
             return 2
         fi
         return 0
@@ -129,6 +132,7 @@ snap_main() {
 
     local name version rev tracking publisher notes paths p answer
     local line count=0 planned=0 kept=0 rc_read=0
+    local -a selected=()
     for line in "${rows[@]}"; do
         [[ -n $line ]] || continue
         IFS=$'\t' read -r name version rev tracking publisher notes <<<"$line"
@@ -146,7 +150,16 @@ snap_main() {
             printf '    数据: 未发现用户数据目录（仍不删除任何目录）\n'
         fi
         answer=''
-        if $apply; then
+        if $remove; then
+            printf '    确认卸载 %s？执行 snap remove（不带 --purge），用户数据目录不删除 [y/N] ' "$name" >&2
+            rc_read=0
+            IFS= read -r -t "$CONFIRM_SECONDS" answer <&9 || rc_read=$?
+            answer=${answer%$'\r'}
+            if (( rc_read > 128 )); then
+                echo "    未在 ${CONFIRM_SECONDS} 秒内收到确认：按取消处理，不做任何修改"
+                answer=''
+            fi
+        elif $apply; then
             printf '    确认将 %s 列入待卸载计划？仅记录不执行，用户数据保留 [y/N] ' "$name" >&2
             rc_read=0
             IFS= read -r -t "$CONFIRM_SECONDS" answer <&9 || rc_read=$?
@@ -158,7 +171,12 @@ snap_main() {
         fi
         case "${answer,,}" in
             y)
-                echo '    决定: 已确认列入待卸载计划（仅记录，未执行；用户数据保留）'
+                if $remove; then
+                    echo '    决定: 已确认卸载（将执行 snap remove）'
+                    selected+=("$name")
+                else
+                    echo '    决定: 已确认列入待卸载计划（仅记录，未执行；用户数据保留）'
+                fi
                 planned=$((planned + 1)) ;;
             *)
                 echo '    决定: 保留（未确认或拒绝），不做任何修改'
@@ -166,9 +184,46 @@ snap_main() {
         esac
     done
 
+    if $remove; then
+        if ((planned == 0)); then
+            echo "清单共 $count 项；未确认任何卸载，未做任何修改。"
+            return 0
+        fi
+        echo
+        echo "将卸载 $planned 项：${selected[*]}"
+        printf '最后确认执行 snap remove？[y/N] '
+        rc_read=0
+        IFS= read -r -t "$CONFIRM_SECONDS" answer <&9 || rc_read=$?
+        answer=${answer%$'\r'}
+        if (( rc_read > 128 )) || [[ ${answer,,} != y ]]; then
+            echo '已取消；未执行任何卸载。'
+            return 3
+        fi
+        local failed=()
+        for name in "${selected[@]}"; do
+            echo "  卸载 $name …"
+            if ! snap remove "$name"; then
+                failed+=("$name")
+                continue
+            fi
+            # 读回确认：必须从清单里消失。
+            if snap list 2>/dev/null | awk 'NR>1{print $1}' | grep -Fxq -- "$name"; then
+                failed+=("$name")
+            else
+                echo "  已卸载 $name（用户数据目录未删除）"
+            fi
+        done
+        if ((${#failed[@]})); then
+            printf '未核验成功卸载：%s；请手动检查 snap list。\n' "${failed[*]}" >&2
+            return 1
+        fi
+        echo "已卸载 ${#selected[@]} 项；用户数据目录未被本脚本删除。"
+        return 0
+    fi
+
     echo "清单共 $count 项；确认列入待卸载计划 $planned 项，保留 $kept 项。"
     if $apply; then
-        echo '未执行任何卸载：真实 snap remove/purge 需要独立备份与数据保留策略，本脚本永不 purge 或删除用户数据。'
+        echo '未执行任何卸载：--apply 只生成计划；实际卸载请用 --remove。'
         return 2
     fi
     echo 'dry-run：未卸载、未 purge、未删除任何数据。'
