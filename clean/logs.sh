@@ -79,8 +79,8 @@ case $mode in
         ;;
     vacuum)
         printf '按 %s=%s 回收旧 journal？[y/N] ' "$limit_kind" "$limit_value"
-        read -r answer || exit 0
-        [[ ${answer,,} == y ]] || { echo '已取消。'; exit 0; }
+        read -r answer || { echo 'EOF：取消' >&2; exit 3; }
+        [[ ${answer,,} == y ]] || { echo '已取消；未截断任何文件。' >&2; exit 3; }
         journalctl --vacuum-"$limit_kind"="$limit_value"
         echo '回收后：'
         journalctl --disk-usage
@@ -103,6 +103,15 @@ case $mode in
                 *.journal) ;;
                 *) echo "跳过非 .journal：$f" >&2; continue ;;
             esac
+            # 扫描时是 ARCHIVED，不代表现在还是：确认窗口内一次 journalctl --rotate
+            # 或 journald 复用 0 字节文件，都会让状态翻转。写之前必须重新确认，
+            # 否则会重现“截断活动日志”那个历史 bug。
+            state=$(LC_ALL=C journalctl --header --file "$f" 2>/dev/null |
+                    sed -n 's/^[[:space:]]*State:[[:space:]]*//p' | head -1)
+            if [[ $state != ARCHIVED ]]; then
+                echo "跳过（状态已变为 ${state:-未知}）：$f" >&2
+                continue
+            fi
             : >"$f" || { echo "截断失败：$f" >&2; exit 1; }
             killed=$((killed + 1))
         done

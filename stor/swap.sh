@@ -29,6 +29,57 @@ check_container() {
     (( rc == 1 )) && [[ $virt == none ]] || { fail "无法判断容器环境"; return 1; }
 }
 
+# 预演用的只读前提检查：把真实执行会拒绝的理由当场打印出来。
+# 与 hard/ufw.sh --dry-run 的既有约定一致：预演仍返回 0，但结论必须显式。
+dry_check() {
+    local root='' mode=$1 mib=$2 blocked=0 avail path state unit
+    # 预演必须是纯文件读取：不调 systemd-detect-virt / systemctl / df 等外部命令，
+    # 这样“预演不改系统、也不依赖外部程序”这条契约仍然成立。
+    # systemctl 才能确认的项（已有单元、setup 服务状态）留到真实执行时判定。
+    if [[ -e /.dockerenv || -e /run/.containerenv ]]; then
+        printf '  阻断：容器环境（检测到容器标记）\n'; blocked=1
+    fi
+    case $mode in
+        zram)
+            [[ -d /run/systemd/system ]] || { printf '  阻断：需要运行中的 systemd\n'; blocked=1; }
+            local gen=0
+            for path in /usr/lib/systemd/system-generators/zram-generator \
+                        /usr/local/lib/systemd/system-generators/zram-generator \
+                        /lib/systemd/system-generators/zram-generator; do
+                [[ -x $path ]] && { gen=1; break; }
+            done
+            (( gen )) || { printf '  阻断：未找到 zram-generator（发行版包 systemd-zram-generator）\n'; blocked=1; }
+            for path in /etc/systemd/zram-generator.conf /run/systemd/zram-generator.conf \
+                        /usr/local/lib/systemd/zram-generator.conf /usr/lib/systemd/zram-generator.conf \
+                        /lib/systemd/zram-generator.conf /sys/block/zram0 /dev/zram0 \
+                        /usr/local/sbin/zram-swap-start.sh /usr/local/sbin/zram-swap-stop.sh; do
+                [[ ! -e $path && ! -L $path ]] || { printf '  阻断：已有配置或设备 %s\n' "$path"; blocked=1; }
+            done
+            if [[ -r /proc/swaps ]] && awk '$1 ~ /^\/dev\/zram[0-9]+$/ {found=1} END{exit found}' /proc/swaps; then
+                printf '  阻断：已有 ZRAM swap\n'; blocked=1
+            fi
+            ;;
+        swapfile)
+            [[ -f /etc/fstab ]] || { printf '  阻断：/etc/fstab 不可读\n'; blocked=1; }
+            if [[ -e /swapfile || -L /swapfile ]]; then
+                printf '  阻断：已存在 /swapfile\n'; blocked=1
+            fi
+            if [[ -f /etc/fstab ]] && awk '$1 == "/swapfile" {found=1} END{exit found}' /etc/fstab; then
+                printf '  阻断：/etc/fstab 已有 /swapfile 配置\n'; blocked=1
+            fi
+            if [[ -r /proc/swaps ]] && awk '$1 == "/swapfile" {found=1} END{exit found}' /proc/swaps; then
+                printf '  阻断：已有活动 /swapfile\n'; blocked=1
+            fi
+            ;;
+    esac
+    if (( blocked )); then
+        printf '  预演结论：存在阻断项，真实执行会在这些检查处中止。\n'
+    else
+        printf '  预演结论：文件层面的检查未发现阻断项。\n'
+    fi
+    return 0
+}
+
 check_host() {
     local root=$1 path state unit
     check_container "$root" || return 1
@@ -167,7 +218,11 @@ main() {
     if [[ $apply == true && ! -t 0 ]]; then echo "无 TTY，不执行。" >&2; return 3; fi
     if [[ -n "$disk" ]]; then
         [[ -z "$mib" && "$disk" =~ ^[1-9][0-9]*$ ]] || { fail "单独指定正整数 --swapfile-mib"; return 1; }
-        if [[ "$apply" == false ]]; then echo "dry-run：新增 /swapfile ($disk MiB)，不替换已有 swap"; return; fi
+        if [[ "$apply" == false ]]; then
+            echo "dry-run：新增 /swapfile ($disk MiB)，不替换已有 swap"
+            dry_check swapfile "$disk"
+            return
+        fi
         (( EUID == 0 )) || { fail "--apply 需要 root"; return 1; }
         read -r -p "新增 /swapfile ($disk MiB)？[y/N] " answer && [[ ${answer,,} == y ]] || return 0
         add_swapfile "" "$disk"
@@ -185,6 +240,7 @@ main() {
     [[ "$mib" =~ ^[1-9][0-9]*$ ]] || { fail "大小必须为正整数 MiB"; return 1; }
     if [[ "$apply" == false ]]; then
         echo "dry-run：计划通过 zram-generator 创建 $mib MiB，启动 dev-zram0.swap 并验证 /proc/swaps。不修改已有 swap。"
+        dry_check zram "$mib"
         return
     fi
     (( EUID == 0 )) || { fail "--apply 需要 root"; return 1; }

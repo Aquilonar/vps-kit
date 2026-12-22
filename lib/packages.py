@@ -47,15 +47,18 @@ APT::Update::Error-Mode "any";
 
 
 def install(names):
-    if not sys.stdin.isatty() or os.geteuid() != 0:
-        raise ValueError("需要交互 root 终端")
+    # 无交互终端 = 未执行（返回 3，与全仓约定一致），不是“失败”也不是“成功”。
+    if not sys.stdin.isatty():
+        raise SystemExit(3)
+    if os.geteuid() != 0:
+        raise ValueError("需要 root")
     release = platform.freedesktop_os_release()
-    distro = release["ID"]
-    if (distro, release["VERSION_ID"]) not in (("debian","12"),("ubuntu","24.04")):
-        raise ValueError("发行版不支持")
+    distro = release.get("ID", "")
+    version = release.get("VERSION_ID", "")
+    mirror["target"](distro, version)   # 与 mirror.py 共用同一张支持矩阵
     if not names or not all(re.fullmatch(r"[a-z0-9][a-z0-9+.-]*", n) for n in names):
         raise ValueError("无效包名")
-    source = Path("/etc/apt/sources.list.d") / mirror["TARGETS"][distro][0]
+    source = Path("/etc/apt/sources.list.d") / mirror["target"](distro, version)[0]
     expected = []
     content = mirror["render"](source.read_text(), distro, expected, switch=False)
     if input("只使用列入白名单的发行版归档，联网刷新独立索引？[y/N] ").lower() != "y":
@@ -70,7 +73,9 @@ def install(names):
         execute("apt-get","update")
         mirror["verify_indexes"](root/"lists", expected, distro, Path(f"/usr/share/keyrings/{distro}-archive-keyring.gpg"))
         pins = [candidate(n,execute("apt-cache","policy",n,capture=True)) for n in names]
-        args = ["--no-remove","--no-install-recommends","install",*pins]
+        # 用户已在上面确认过；这里必须带 -y，否则 apt 会二次询问，
+        # 在 stdin 不可读时整笔事务失败而不是按已确认执行。
+        args = ["--no-remove","--no-install-recommends","-y","install",*pins]
         execute("apt-get","--simulate",*args)
         if input("安装以上事务？[y/N] ").lower() != "y": return 3
         execute("apt-get",*args)
@@ -84,4 +89,4 @@ def install(names):
 if __name__=="__main__":
     os.umask(0o077)
     try: sys.exit(install(sys.argv[1:]))
-    except (ValueError,OSError,EOFError,subprocess.SubprocessError) as exc: sys.exit(f"拒绝/未完成: {exc}")
+    except (ValueError,KeyError,OSError,EOFError,subprocess.SubprocessError) as exc: sys.exit(f"拒绝/未完成: {exc}")

@@ -23,10 +23,19 @@ conn_repo_install() {
     local line="deb [signed-by=$keyring] $url $suite $component"
 
     [[ -f $keyring && ! -L $keyring ]] || conn_die "缺少 $name 的 keyring：$keyring；未做任何修改"
-    local got
-    got=$(gpg --no-default-keyring --keyring "$keyring" --with-colons --fingerprint 2>/dev/null |
-          awk -F: '/^fpr:/{print $10}' | head -n1)
-    [[ -n $got ]] || conn_die "无法读取 $name keyring 指纹；未做任何修改"
+    # 只比第一行指纹是不够的：gpg 会为每把 key（含子钥）输出多行 fpr，
+    # keyring 里多塞一把 key 时 head -n1 仍然匹配，signed-by 的信任集合就被悄悄扩大。
+    # 这里要求恰好一把 key，且该 key 的主指纹完全等于期望值。
+    local count got out gpg_rc=0
+    out=$(gpg --no-default-keyring --keyring "$keyring" --with-colons --fixed-list-mode --list-keys 2>/dev/null) || gpg_rc=$?
+    (( gpg_rc == 0 )) || conn_die "无法读取 $name keyring 指纹（gpg 退出 $gpg_rc）；未做任何修改"
+    read -r count got < <(
+        awk -F: '
+            $1 == "pub" { n++; next }
+            $1 == "fpr" && n == 1 && !p { p = $10 }
+            END { printf "%d %s\n", n + 0, (p == "" ? "-" : p) }' <<<"$out")
+    [[ -n ${count:-} && $count =~ ^[0-9]+$ ]] || conn_die "无法读取 $name keyring 指纹；未做任何修改"
+    (( count == 1 )) || conn_die "$name keyring 含 $count 把 key（期望恰好 1 把）；未做任何修改"
     [[ $got == "$fpr" ]] || conn_die "$name keyring 指纹不匹配（期望 $fpr，实际 $got）；未做任何修改"
 
     if [[ -e $list && ! -L $list ]]; then
@@ -94,8 +103,27 @@ conn_pinned_install() {
     [[ $actual == "$sha" ]] || conn_die "摘要不匹配（期望 $sha，实际 $actual）；未安装"
 
     conn_say "摘要已核验，安装到 $dest …"
-    install -m 0755 -- "$tmp" "$dest" || conn_die "安装到 $dest 失败"
-    "$verify" "$@" || conn_die "安装后核验失败：$dest"
+    # verify 是对最终路径做检查（可能是 `--version` 之类的调用），所以必须先落到 $dest。
+    # 但核验失败时不能把一个未通过验证的 0755 可执行文件留在系统上：
+    # 备份旧文件，失败就恢复；原本没有旧文件就删除。
+    local had_old=false
+    if [[ -e $dest ]]; then
+        had_old=true
+        cp -a -- "$dest" "$dest.vpskit-bak" || conn_die "无法备份 $dest；未安装"
+    fi
+    if ! install -m 0755 -- "$tmp" "$dest"; then
+        $had_old && mv -f -- "$dest.vpskit-bak" "$dest"
+        conn_die "安装到 $dest 失败"
+    fi
+    if ! "$verify" "$@"; then
+        if $had_old; then
+            mv -f -- "$dest.vpskit-bak" "$dest"
+            conn_die "安装后核验失败：$dest；已恢复原文件"
+        fi
+        rm -f -- "$dest"
+        conn_die "安装后核验失败：$dest；已删除未通过验证的文件"
+    fi
+    rm -f -- "$dest.vpskit-bak"
     conn_say "已安装并核验：$dest ($version)"
 }
 

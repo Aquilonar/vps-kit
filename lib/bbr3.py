@@ -96,10 +96,18 @@ def verify_key():
                           "--with-colons", "--fingerprint"],
                          env=ENV, text=True, capture_output=True)
     need(res.returncode == 0, "无法读取 XanMod keyring；未做任何修改")
-    fprs = {line.split(":")[9].upper() for line in res.stdout.splitlines()
-            if line.startswith("fpr:")}
-    need(KEY_FPR in fprs,
-         f"XanMod keyring 指纹不匹配（期望 {KEY_FPR}，实际 {sorted(fprs) or '(空)'}）；未做任何修改")
+    # 必须恰好一把 key，且该 key 的主指纹等于期望值。
+    # 用「集合包含」会让 keyring 里多出来的任何一把 key 都静默通过。
+    keys = 0
+    primary = None
+    for line in res.stdout.splitlines():
+        if line.startswith("pub:"):
+            keys += 1
+        elif line.startswith("fpr:") and keys == 1 and primary is None:
+            primary = line.split(":")[9].upper()
+    need(keys == 1, f"XanMod keyring 含 {keys} 把 key（期望恰好 1 把）；未做任何修改")
+    need(primary == KEY_FPR.upper(),
+         f"XanMod keyring 指纹不匹配（期望 {KEY_FPR}，实际 {primary or '(空)'}）；未做任何修改")
 
 
 def write_source(codename):
@@ -108,10 +116,14 @@ def write_source(codename):
     need(not SOURCE.is_symlink(), f"{SOURCE} 是符号链接，拒绝修改")
     if SOURCE.exists():
         current = SOURCE.read_bytes()
-        need(b"signed-by=" in current and b"deb.xanmod.org" in current,
-             f"{SOURCE} 已存在且不是本工具写入的格式；拒绝覆盖，请手动核对")
-        if current == want:
-            return False
+        # 只在“已经是完全相同的一行”时才认领。旧写法只要求文件里任意位置出现
+        # signed-by= 和 deb.xanmod.org，于是带额外 components、[arch=…]、deb-src
+        # 或注释的已有条目会被整行替换掉——那是别人的配置，不能被静默丢弃。
+        need(current == want,
+             f"{SOURCE} 已存在且内容与目标不同；拒绝覆盖，请手动核对。\n"
+             f"  当前：{current.decode(errors='replace').strip()}\n"
+             f"  目标：{want.decode().strip()}")
+        return False
         stage = SOURCE.with_name(SOURCE.name + ".vpskit-new")
         stage.write_bytes(want)
         os.chmod(stage, 0o644)
@@ -137,7 +149,10 @@ def write_sysctl():
 def foreign_bbr_configs():
     """其他工具留下的 BBR 持久配置：只报告，不删除。"""
     hits = []
-    for f in sorted(SYSCTL_DIR.glob("*.conf")):
+    # /etc/sysctl.conf 是 systemd-sysctl 最后读取的文件，会覆盖 sysctl.d 里的设置；
+    # 只扫 sysctl.d/*.conf 会把“写了但重启后不生效”判成已持久化。
+    candidates = [Path("/etc/sysctl.conf"), *sorted(SYSCTL_DIR.glob("*.conf"))]
+    for f in candidates:
         if f == SYSCTL_FILE:
             continue
         try:
@@ -194,13 +209,32 @@ def rollback():
     need(os.geteuid() == 0, "需要 root")
     level = cpu_level()
     meta = f"linux-xanmod-lts-{level}"
+    removed = False
     if installed_meta(level):
         print(f"卸载 {meta}（只删元包，不删具体内核包）…")
         run("apt-get", "remove", "-y", meta)
+        removed = True
+    else:
+        print(f"未找到由本工具安装的元包 {meta}；可能已卸载，或当前 CPU 级别与其不同。")
+    # 源文件也是本工具写的：不删掉它，系统会一直带着一个指向 XanMod 的 apt 源。
+    if SOURCE.exists() and not SOURCE.is_symlink():
+        current = SOURCE.read_bytes()
+        if b"deb.xanmod.org" in current:
+            SOURCE.unlink()
+            print(f"已删除 {SOURCE}")
+            run("apt-get", "update")   # 让 apt 索引不再引用已删除的源
+            removed = True
+        else:
+            print(f"{SOURCE} 不是 XanMod 源，保留未动。")
     if SYSCTL_FILE.exists():
         SYSCTL_FILE.unlink()
         print(f"已删除 {SYSCTL_FILE}")
+        removed = True
+    need(removed, "没有找到由本工具安装的任何内容；系统未修改")
     print("注意：具体内核包仍在 /boot；确认新内核不再需要后再手动清理，避免删掉当前内核。")
+    cc = Path("/proc/sys/net/ipv4/tcp_congestion_control")
+    if cc.is_file() and cc.read_text(errors="replace").strip() == "bbr":
+        print("当前运行内核仍在使用 bbr；如需回到发行版内核，请重启后确认 uname -r。")
 
 
 def main(argv):

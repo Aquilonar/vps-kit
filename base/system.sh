@@ -87,6 +87,6 @@ hostname_prompt() {
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
-    [[ -t 0 ]] || { echo '无交互终端：保持主机名、时区及 NTP 不变。'; exit 0; }
+    [[ -t 0 ]] || { echo '无交互终端：保持主机名、时区及 NTP 不变。' >&2; exit 3; }
     hostname_prompt /etc/hosts
 fi

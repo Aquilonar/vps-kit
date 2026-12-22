@@ -81,19 +81,30 @@ status() {
 
 do_uninstall() {
     (( EUID == 0 )) || conn_die '--uninstall 需要 root'
-    if command -v systemctl >/dev/null 2>&1 && [[ -f /etc/systemd/system/$UNIT ]]; then
-        printf '停止并卸载 cloudflared？[y/N] '
-        read -r a || exit 0
-        [[ ${a,,} == y ]] || { echo '已取消。'; exit 0; }
-        cloudflared service uninstall 2>/dev/null || target=1
-        systemctl disable --now "$UNIT" 2>/dev/null || true
-        rm -f "/etc/systemd/system/$UNIT"
-        systemctl daemon-reload 2>/dev/null || true
+    if ! command -v cloudflared >/dev/null 2>&1 && [[ ! -f /etc/apt/sources.list.d/vpskit-cloudflare.list ]]; then
+        echo 'cloudflared 未安装；无操作。'
+        return 1
     fi
+    printf '停止并卸载 cloudflared？[y/N] '
+    read -r a || exit 0
+    [[ ${a,,} == y ]] || { echo '已取消。'; exit 3; }
+    local rc=0
+    if command -v cloudflared >/dev/null 2>&1; then
+        cloudflared service uninstall 2>/dev/null || rc=$?
+    fi
+    systemctl disable --now "$UNIT" 2>/dev/null || true
+    rm -f "/etc/systemd/system/$UNIT"
+    systemctl daemon-reload 2>/dev/null || true
     if [[ -f /etc/apt/sources.list.d/vpskit-cloudflare.list ]]; then
-        apt-get remove -y cloudflared || true
+        apt-get remove -y cloudflared || rc=$?
         rm -f /etc/apt/sources.list.d/vpskit-cloudflare.list
     fi
+    # 用可观察的结果判定，而不是用某条命令的返回码。
+    if command -v cloudflared >/dev/null 2>&1; then
+        echo '卸载未完成：cloudflared 仍在 PATH 中。' >&2
+        return 1
+    fi
+    (( rc == 0 )) || echo "注意：service uninstall 返回 $rc，但二进制已移除。" >&2
     echo '已卸载。'
 }
 
@@ -140,7 +151,7 @@ main() {
     local line=''
     IFS= read -r line || true
     if [[ -z ${line//[[:space:]]/} ]]; then
-        echo '已取消：没有粘贴内容。cloudflared 已安装但未配置隧道。'
+        echo '已取消：没有粘贴内容。cloudflared 已安装但未配置隧道。' >&2
         return 3
     fi
 

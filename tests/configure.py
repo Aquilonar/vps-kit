@@ -24,7 +24,9 @@ class ConfigTests(unittest.TestCase):
                 if op=='show': return 'yes' if 'CanNTP' in args else state[0]
                 self.assertEqual(op, 'set-'+mode)
                 state[0]=args[0]
-            self.session(lambda:c.clock(mode), [new,'n'], cmd)
+            # 回答 n 是「取消」，必须显式报 Cancelled，不能默默返回成功。
+            with self.assertRaises(c.Cancelled):
+                self.session(lambda:c.clock(mode), [new,'n'], cmd)
             self.assertEqual(state,[old])
             self.session(lambda:c.clock(mode), [new,'y'], cmd)
             self.assertEqual(state,[new])

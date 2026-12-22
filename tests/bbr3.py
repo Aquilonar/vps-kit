@@ -50,8 +50,21 @@ class Bbr3Tests(unittest.TestCase):
                         b.release()
 
     def test_key_fingerprint_is_enforced(self):
-        good = f"fpr:::::::::{b.KEY_FPR}:\n"
-        bad = "fpr:::::::::0000000000000000000000000000000000000000:\n"
+        # 真实的 gpg --with-colons 输出：每把 key 有一条 pub: 记录，
+        # 后面跟着主指纹的 fpr: 记录（子钥还会再来一组 sub:/fpr:）。
+        # 只喂 fpr: 行不是真实形状，会让“恰好一把 key”的判定失去意义。
+        def keyring(*fprs):
+            lines = []
+            for f in fprs:
+                lines.append("pub:u:255:22:AAAA:0:0::::::scESC::::::23::0:")
+                lines.append(f"fpr:::::::::{f}:")
+                lines.append("sub:u:255:22:BBBB:0:0::::::s::::::23:")
+                lines.append("fpr:::::::::1111111111111111111111111111111111111111:")
+            return "\n".join(lines) + "\n"
+        good = keyring(b.KEY_FPR)
+        bad = keyring("0000000000000000000000000000000000000000")
+        # 多塞一把 key：主指纹仍然匹配，但信任集合被扩大，必须拒绝。
+        extra = keyring(b.KEY_FPR, "2222222222222222222222222222222222222222")
         with patch.object(Path, "is_file", return_value=False):
             with self.assertRaises(b.Refused):
                 b.verify_key()
@@ -60,6 +73,9 @@ class Bbr3Tests(unittest.TestCase):
             run.return_value = subprocess.CompletedProcess([], 0, good, "")
             b.verify_key()
             run.return_value = subprocess.CompletedProcess([], 0, bad, "")
+            with self.assertRaises(b.Refused):
+                b.verify_key()
+            run.return_value = subprocess.CompletedProcess([], 0, extra, "")
             with self.assertRaises(b.Refused):
                 b.verify_key()
             run.return_value = subprocess.CompletedProcess([], 1, "", "boom")

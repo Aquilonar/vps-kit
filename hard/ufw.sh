@@ -108,29 +108,138 @@ ufw_console() {
 # --- UFW 状态读取 ---
 status_text() { LC_ALL=C probe ufw status verbose 2>/dev/null; }
 
+# 把 ufw status verbose 解析成 "To|Action|From" 行。
+# 不靠数第 2/3 个字段：To 可能是 "22/tcp (v6)"、"22,80/tcp"、应用名（OpenSSH）或 "Anywhere"，
+# From 也可能是 "Anywhere" 或具体来源。老写法只认四字段无来源形式，会把
+# "22/tcp ALLOW IN 10.0.0.0/8" 当成全局放行，并完全漏掉 "OpenSSH DENY IN"。
+ufw_rows() {
+    awk '
+        { sub(/\r$/, "") }
+        /^[ \t]*$/ { next }
+        /^Status:/ { next }
+        /^[ \t]*To[ \t]+Action/ { next }
+        /^[ \t]*-+[ \t]+-+/ { next }
+        {
+            n = split($0, f, /[ \t]+/)
+            if (n > 0 && f[1] == "") { for (i = 1; i < n; i++) f[i] = f[i+1]; n-- }
+            ai = 0
+            for (i = 1; i <= n; i++) if (f[i] ~ /^(ALLOW|DENY|REJECT|LIMIT)$/) { ai = i; break }
+            if (ai == 0) next
+            to = ""
+            for (i = 1; i < ai; i++) to = to (to == "" ? "" : " ") f[i]
+            gsub(/\(v6\)/, "", to); sub(/[ \t]+$/, "", to)
+            from = ""; seen = 0
+            for (i = ai + 1; i <= n; i++) {
+                if (!seen && (f[i] == "IN" || f[i] == "OUT")) { seen = 1; continue }
+                if (seen) from = from (from == "" ? "" : " ") f[i]
+            }
+            gsub(/\(v6\)/, "", from); sub(/[ \t]+$/, "", from)
+            print to "|" f[ai] "|" from
+        }'
+}
+
+# 默认策略。UFW 未启用时 `ufw status verbose` 只有 "Status: inactive" 一行，
+# 没有 Default: 行；此时只能退回去读 /etc/default/ufw 的持久策略，
+# 否则新机器上唯一的写路径会永远以「无法解析默认策略」阻断。
 defaults_of() {
     local line value
     line=$(grep -m1 '^Default: ' <<<"$1" || true)
-    [[ -n $line ]] || return 1
-    value=$(sed -n 's/^Default: \([a-z]*\) (incoming), \([a-z]*\) (outgoing).*/\1 \2/p' <<<"$line")
-    [[ -n $value ]] || return 1
-    printf '%s\n' "$value"
+    if [[ -n $line ]]; then
+        value=$(sed -n 's/^Default: \([a-z]*\) (incoming), \([a-z]*\) (outgoing).*/\1 \2/p' <<<"$line")
+        [[ -n $value ]] || return 1
+        printf '%s\n' "$value"
+        return 0
+    fi
+    is_active "$1" && return 1
+    ufw_defaults_file
 }
 
+# 从 /etc/default/ufw 读取持久默认策略（只在 UFW 未启用时作为 before 状态使用）。
+# 该文件用 ACCEPT/DROP/REJECT，而 `ufw status` 用 allow/deny/reject；必须统一术语，
+# 否则会把 ACCEPT 当成“非 allow”，从而多发一条 ufw default allow outgoing。
+ufw_defaults_file() {
+    local f=${UFW_DEFAULTS_FILE:-/etc/default/ufw} inc outg
+    [[ -r $f ]] || return 1
+    inc=$(sed -n 's/^DEFAULT_INPUT_POLICY="\{0,1\}\([A-Za-z]*\)"\{0,1\}.*/\1/p' "$f" | head -1)
+    outg=$(sed -n 's/^DEFAULT_OUTPUT_POLICY="\{0,1\}\([A-Za-z]*\)"\{0,1\}.*/\1/p' "$f" | head -1)
+    [[ -n $inc && -n $outg ]] || return 1
+    printf '%s %s\n' "$(ufw_term "$inc")" "$(ufw_term "$outg")"
+}
+
+# /etc/default/ufw 的术语 -> ufw status 的术语
+ufw_term() {
+    case ${1,,} in
+        accept|allow) printf 'allow' ;;
+        drop|deny)    printf 'deny' ;;
+        reject)       printf 'reject' ;;
+        *) return 1 ;;
+    esac
+}
+
+# 只有 From 恰好是 Anywhere 才算「对所有来源放行」。
+# 带来源限制的 ALLOW 不能当成已放行：翻成默认拒绝后，该端口就只剩受限来源可达，
+# 而读回校验也会因为同一份解析而误判成功（SSH 锁死 + 报已完成）。
 allowed_specs() {
-    awk '$1 ~ /^[0-9]+\/(tcp|udp)$/ && (($2 == "ALLOW" && $3 == "IN") || ($2 == "(v6)" && $3 == "ALLOW" && $4 == "IN")) { print $1 }' <<<"$1" | sort -u
+    ufw_rows <<<"$1" | awk -F'|' '
+        $2 == "ALLOW" && $3 == "Anywhere" {
+            n = split($1, parts, ",")
+            for (i = 1; i <= n; i++) {
+                p = parts[i]; gsub(/[ \t]/, "", p)
+                if (p ~ /^[0-9]+\/(tcp|udp)$/) print p
+            }
+        }' | sort -u
 }
 
-conflict_specs() {
-    # DENY/REJECT 可能导致锁死；LIMIT 为限速放行，追加无条件 ALLOW 会改变策略。
-    awk '$1 ~ /^[0-9]+\/(tcp|udp)$/ && (($2 ~ /^(DENY|REJECT|LIMIT)$/ && $3 == "IN") || ($2 == "(v6)" && $3 ~ /^(DENY|REJECT|LIMIT)$/ && $4 == "IN")) { print $1 }' <<<"$1" | sort -u
+# 把 ufw 的 To 字段解析成 port/proto 规格。应用名（OpenSSH）用 `ufw app info` 解析；
+# 解析不出来才算「覆盖范围未知」。
+to_specs() {
+    local to=$1 p found=0
+    to=${to//,/ }
+    for p in $to; do
+        if [[ $p =~ ^[0-9]+/(tcp|udp)$ ]]; then
+            printf '%s\n' "$p"; found=1
+        elif [[ -n $p ]]; then
+            local -a ports=()
+            mapfile -t ports < <(app_specs "$p")
+            if ((${#ports[@]})); then
+                printf '%s\n' "${ports[@]}"; found=1
+            else
+                return 1     # 无法解析：调用方按“覆盖一切”处理
+            fi
+        fi
+    done
+    (( found ))
+}
+
+app_specs() {
+    local name=$1 out
+    [[ -n $name && $name != Anywhere ]] || return 1
+    out=$(probe ufw app info "$name" 2>/dev/null) || return 1
+    sed -n 's/^[[:space:]]*Port:[[:space:]]*//p' <<<"$out" |
+        tr ',' '\n' | sed 's/[[:space:]]//g' | grep -E '^[0-9]+/(tcp|udp)$'
+}
+
+# 冲突判定：任何 DENY/REJECT/LIMIT 都可能锁死；LIMIT 是限速放行，追加无条件
+# ALLOW 会改变策略。To 解析不出来（Anywhere / 未知应用名）时按「覆盖一切」处理。
+conflict_hits() {
+    local spec=$1 status=$2 to action from row
+    while IFS='|' read -r to action from; do
+        [[ -n $action ]] || continue
+        case $action in DENY|REJECT|LIMIT) ;; *) continue ;; esac
+        [[ $to == Anywhere ]] && return 0
+        if ! row=$(to_specs "$to"); then
+            return 0     # 覆盖范围未知 -> 宁可拒绝，也不要猜
+        fi
+        grep -Fxq -- "$spec" <<<"$row" && return 0
+    done < <(ufw_rows <<<"$status")
+    return 1
 }
 
 is_active() { grep -qx 'Status: active' <<<"$1"; }
 
 # --- 证据收集：只读；任何不确定都追加阻断原因 ---
 collect_evidence() {
-    local listen='' conns='' props='' sock='' state='' sub='' mainpid=''
+    local listen='' ulisten='' conns='' props='' sock='' state='' sub='' mainpid=''
     local st rq sq laddr paddr rest port pid key p a owner
     local -a unattributed=()
     local -A sshport=()
@@ -145,6 +254,12 @@ collect_evidence() {
     if ! listen=$(probe ss -H -lntp 2>/dev/null); then
         block '无法读取监听套接字（ss -H -lntp 失败）'
         listen=''
+    fi
+    # UDP 监听单独采集：默认拒绝入站会连 UDP 一起掐断（WireGuard/DNS/QUIC）。
+    # 只看 ss -lntp 会让这些服务完全隐形，随后被静默切断还报“已完成”。
+    if ! ulisten=$(probe ss -H -lnup 2>/dev/null); then
+        block '无法读取 UDP 监听套接字（ss -H -lnup 失败）'
+        ulisten=''
     fi
     if ! conns=$(probe ss -H -ntp state established 2>/dev/null); then
         block '无法读取现有 TCP 连接（ss -ntp state established 失败）'
@@ -189,9 +304,18 @@ collect_evidence() {
             sshport[$port]=1
         else
             a=$(addr_of "$laddr" || printf '%s' '?')
-            other["$port $a"]=${rest:-unknown}
+            other["$port/tcp $a"]=${rest:-unknown}
         fi
     done <<<"$listen"
+
+    # UDP 监听：不要求归属到 sshd，但必须让用户看见，并纳入放行计划。
+    while read -r st rq sq laddr paddr rest; do
+        [[ -n ${laddr:-} ]] || continue
+        port=$(port_of "$laddr" || true)
+        [[ -n $port ]] || continue
+        a=$(addr_of "$laddr" || printf '%s' '?')
+        other["$port/udp $a"]=${rest:-unknown}
+    done <<<"$ulisten"
 
     if (( ${#unattributed[@]} )); then
         for key in "${unattributed[@]}"; do
@@ -208,7 +332,7 @@ collect_evidence() {
     # 其他监听端口：非回环且未声明即阻断（默认拒绝会中断这些服务）
     if (( ${#other[@]} )); then
         for key in "${!other[@]}"; do
-            p=${key%% *}
+            p=${key%% *}          # port/proto
             a=${key#* }
             OTHER_LINES+=("$p $a ${other[$key]}")
             is_loopback "$a" || needed[$p]=1
@@ -219,10 +343,10 @@ collect_evidence() {
         for p in "${!needed[@]}"; do
             declared=0
             for key in ${ALLOW_SPECS[@]+"${ALLOW_SPECS[@]}"}; do
-                [[ $key == "$p/tcp" ]] && { declared=1; break; }
+                [[ $key == "$p" ]] && { declared=1; break; }
             done
             if (( ! declared )); then
-                block "其他监听端口 $p/tcp 未在放行计划内：默认拒绝会中断该服务；确认后加 --allow $p/tcp，或先停用该服务"
+                block "其他监听端口 $p 未在放行计划内：默认拒绝会中断该服务；确认后加 --allow $p，或先停用该服务"
             fi
         done
     fi
@@ -348,7 +472,7 @@ ufw_apply_changes() {
     # UFW 按顺序匹配：已存在针对 SSH 端口的 DENY/REJECT/LIMIT 时，追加 allow
     # 不能保证不锁死或维持原限速策略；无法安全排序即阻断。
     for r in "${RULES[@]}"; do
-        if has_item "$r" $(conflict_specs "$status"); then
+        if conflict_hits "$r" "$status"; then
             warn "阻断：已存在针对 $r 的 DENY/REJECT/LIMIT 规则，无法保证 SSH 策略不被破坏"
             return 2
         fi
@@ -422,7 +546,7 @@ ufw_apply_changes() {
             warn "读回校验失败：规则 $r 未生效"
             return 1
         fi
-        if has_item "$r" $(conflict_specs "$status"); then
+        if conflict_hits "$r" "$status"; then
             warn "读回校验失败：规则 $r 同时存在 DENY/REJECT/LIMIT"
             return 1
         fi
@@ -543,7 +667,7 @@ main() {
             return 2
         fi
         for r in "${RULES[@]}"; do
-            if has_item "$r" $(conflict_specs "$status_pre"); then
+            if conflict_hits "$r" "$status_pre"; then
                 warn "阻断：已存在针对 $r 的 DENY/REJECT/LIMIT 规则，无法保证 SSH 策略不被破坏"
                 return 2
             fi

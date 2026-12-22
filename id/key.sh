@@ -2,18 +2,29 @@
 set -euo pipefail
 # Run as the target user; avoid privileged writes into someone else's home.
 (( EUID != 0 )) || { echo '请作为目标普通用户直接运行，拒绝 root 代写。' >&2; exit 2; }
-[[ -t 0 ]] && read -r -p '输入单行 OpenSSH 公钥（回车取消）：' key && [[ -n $key ]] || exit 0
-[[ $key =~ ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521))[[:space:]] ]] || exit 2
-ssh-keygen -lf /dev/stdin <<<"$key"
+# 无终端 = 未执行，必须返回 3。老写法 `[[ -t 0 ]] && read … || exit 0` 会在没有终端时
+# 返回 0，等于跳过下面整个登录验证关卡还报告成功——调用方会以为 Key 已验证。
+[[ -t 0 ]] || { echo '无交互终端，不执行。' >&2; exit 3; }
+read -r -p '输入单行 OpenSSH 公钥（回车取消）：' key || { echo 'EOF：取消' >&2; exit 3; }
+[[ -n $key ]] || { echo '已取消；未写入任何文件。' >&2; exit 3; }
+[[ $key =~ ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521))[[:space:]] ]] || {
+    echo '错误：这不像一行 OpenSSH 公钥（应以 ssh-ed25519/ssh-rsa/ecdsa-… 开头）。' >&2; exit 2; }
+ssh-keygen -lf /dev/stdin <<<"$key" || { echo '错误：公钥无法解析。' >&2; exit 2; }
 home=$(getent passwd "$(id -un)" | cut -d: -f6)
-[[ -d $home && $home == "$(realpath -e -- "$home")" && -O $home ]] || exit 2
-read -r -p '追加到本人 ~/.ssh/authorized_keys？[y/N] ' a && [[ ${a,,} == y ]] || exit 0
+[[ -d $home && $home == "$(realpath -e -- "$home")" && -O $home ]] || {
+    echo "错误：$home 不是本人拥有的普通目录。" >&2; exit 2; }
+read -r -p '追加到本人 ~/.ssh/authorized_keys？[y/N] ' a || { echo 'EOF：取消' >&2; exit 3; }
+[[ ${a,,} == y ]] || { echo '已取消；未写入任何文件。' >&2; exit 3; }
 umask 077
 dir=$home/.ssh
 [[ -d $dir ]] || mkdir -- "$dir"
-[[ ! -L $dir && -O $dir && $(stat -c %a "$dir") == 700 ]] || exit 2
+[[ ! -L $dir && -O $dir && $(stat -c %a "$dir") == 700 ]] || {
+    echo "错误：$dir 必须是本人拥有、权限 700、且不是符号链接的目录。" >&2
+    echo "       修复：chmod 700 -- $dir" >&2; exit 2; }
 f=$dir/authorized_keys
-[[ ! -L $f && ( ! -e $f || ( -f $f && -O $f && $(stat -c %h "$f") == 1 && $(stat -c %a "$f") == 600 ) ) ]] || exit 2
+[[ ! -L $f && ( ! -e $f || ( -f $f && -O $f && $(stat -c %h "$f") == 1 && $(stat -c %a "$f") == 600 ) ) ]] || {
+    echo "错误：$f 必须是本人拥有的普通文件、权限 600、且没有硬链接。" >&2
+    echo "       修复：chmod 600 -- $f（先确认内容无误）" >&2; exit 2; }
 if [[ ! -e $f ]] || ! grep -Fxq -- "$key" "$f"; then printf '\n%s\n' "$key" >>"$f"; fi
 grep -Fxq -- "$key" "$f"
 

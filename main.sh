@@ -12,7 +12,13 @@ while (($#)); do
         --recommended) recommended=true ;;
         --snapshot) snapshot=true ;;
         --base-url) echo '已移除远程脚本来源。' >&2; exit 2 ;;
-        --cache-dir) (($# >= 2)) || { usage >&2; exit 2; }; shift ;; # legacy no-op; never touch it
+        --cache-dir)
+            # 旧参数已废弃。只消费明确存在的值，绝不能把下一个选项（例如 --dry-run）
+            # 当成它的值吃掉——那会绕过预演，直接进执行路径。
+            (($# >= 2)) || { usage >&2; exit 2; }
+            [[ $2 != -* ]] || { echo '--cache-dir 需要一个值；已废弃，请直接省略该参数。' >&2; exit 2; }
+            shift 2
+            continue ;;
         --no-cache) : ;;
         -h|--help) usage; exit ;;
         *) usage >&2; exit 2 ;;
@@ -31,6 +37,7 @@ MAIN|组网与穿透 (Connectivity)|CONN_SUB|submenu|ALL
 MAIN|收尾清理 (Cleanup)|CLEAN_SUB|submenu|ALL
 MAIN|信息快照 (Summary)|summary.sh|script|ALL
 
+BASE_SUB|环境预检（只读，报告哪些功能可用）|base/preflight.sh|script|ALL
 BASE_SUB|更新软件源 (Mirror)|base/mirror.sh|script|ALL
 BASE_SUB|修改主机名|base/system.sh|script|ALL
 BASE_SUB|设置时区|base/timezone.sh|script|ALL
@@ -62,9 +69,9 @@ RUN_SUB|安装发行版 Node.js（非 NVM）|run/node.sh|script|ALL
 RUN_SUB|创建独立 Python3 venv（不下载包）|run/py.sh|script|ALL
 
 CONN_SUB|Tailscale 组网（官方源）|conn/ts.sh|script|ALL
-CONN_SUB|Cloudflare cloudflared（固定产物）|conn/warp.sh|script|KVM_ONLY
-CONN_SUB|Frp 穿透客户端（固定产物）|conn/frp.sh|script|ALL
-CONN_SUB|Komari 探针客户端（固定产物）|conn/komari.sh|script|ALL
+CONN_SUB|Cloudflare Tunnel（cloudflared，官方源）|conn/warp.sh|script|ALL
+CONN_SUB|Frp 穿透客户端|conn/frp.sh|script|ALL
+CONN_SUB|Komari 探针客户端|conn/komari.sh|script|ALL
 
 CLEAN_SUB|查看/卸载已安装 Snap|clean/snap.sh|script|ALL
 CLEAN_SUB|清理系统包缓存|clean/cache.sh|script|ALL
@@ -81,6 +88,15 @@ local_file() {
     [[ -f $f && $(realpath -e -- "$f") == "$f" ]] || { warn "缺少本地模块或不安全路径: $1"; return 1; }
     printf '%s\n' "$f"
 }
+# 组合语义要先定下来，不要静默地让一种模式压过另一种。
+if $snapshot && $DRY_RUN; then
+    echo '--snapshot 会读取并执行 summary.sh，与 --dry-run（不执行任何东西）冲突。' >&2
+    exit 2
+fi
+if $snapshot && $recommended; then
+    echo '--snapshot 与 --recommended 互斥，请只选一个。' >&2
+    exit 2
+fi
 flow=$(local_file flow/recommended.sh)
 if $snapshot; then exec bash "$(local_file summary.sh)"; fi
 IS_LXC=false
@@ -124,24 +140,29 @@ run_module() {
         base/system.sh|base/pkgs.sh|base/lang.sh|stor/swap.sh|stor/tuning.sh|id/user.sh|clean/cache.sh|clean/logs.sh)
             if ((EUID!=0)); then warn "$1 需要 root"; return 2; fi ;;
     esac
-    case "$1" in
-        net/bbr3.sh) bash "$file" ;;
-        conn/ts.sh) bash "$file" ;;
-        clean/snap.sh) bash "$file" ;;
-        *) bash "$file" ;;
-    esac
+    bash "$file"
 }
 source "$flow"
 if $DRY_RUN; then
     echo 'dry-run：不下载、不写入、不执行模块'
     if $recommended; then recommended_main
     else
+        # 预演也要核对模块真的在这个 checkout 里：否则“预演通过、执行才报缺少模块”。
+        missing=0
         while IFS='|' read -r _ name rel type _; do
             if [[ $type == manual ]]; then ssh_auth_notice; continue; fi
             [[ $type == script ]] || continue
             if blocked "$rel"; then printf '[阻塞] '; fi
+            if ! local_file "$rel" >/dev/null; then
+                printf '%s: %s [缺失或不安全路径]\n' "$name" "$rel"
+                missing=1
+                continue
+            fi
             printf '%s: %s\n' "$name" "$rel"
         done <<< "$MENU_DATA"
+        if (( missing )); then
+            echo 'dry-run：存在缺失或不安全的模块路径，真实执行会拒绝这些条目。' >&2
+        fi
     fi
     exit 0
 fi
@@ -191,6 +212,6 @@ check_bbr_changed() {
     reboot_prompted=true
 }
 
-if $recommended; then recommended_main || true; else menu MAIN || true; fi
+if $recommended; then recommended_main; flow_rc=$?; else menu MAIN; flow_rc=$?; fi
 check_bbr_changed
-exit 0
+exit "$flow_rc"

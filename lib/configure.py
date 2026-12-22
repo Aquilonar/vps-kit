@@ -12,6 +12,14 @@ class Refused(ValueError):
     pass
 
 
+class Cancelled(Exception):
+    """用户取消（空输入、回答非 y、Ctrl-D）。不是成功，也不改动系统。"""
+
+
+def cancel():
+    raise Cancelled()
+
+
 def require(condition, reason):
     if not condition:
         raise Refused(reason)
@@ -26,7 +34,9 @@ def ask(message):
 
 
 def consent(plan):
-    return ask(plan + " 执行？[y/N] ").lower() == "y"
+    if ask(plan + " 执行？[y/N] ").lower() != "y":
+        cancel()
+    return True
 
 
 def change(steps):
@@ -62,7 +72,7 @@ def clock(mode):
     old = read()
     value = ask(f"{prop}={old}。新值 (回车取消):")
     if not value:
-        return
+        cancel()
     if mode == "timezone":
         zones = run("timedatectl", "list-timezones").splitlines()
         require(old in zones and value in zones, "无法验证时区或回滚值")
@@ -72,12 +82,14 @@ def clock(mode):
     if value != old and consent(f"{prop}: {old} -> {value}"):
         change([setting(read, lambda v: run("timedatectl", verb, v), value)])
         print("已验证", prop, "=", value, "（服务开关不等于已完成校时）")
+    else:
+        print(f"{prop} 已是 {old}；未做变更。")
 
 
 def interface():
     name = ask("接口名（回车取消）:")
     if not name:
-        return None
+        cancel()
     require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}", name) and name != "lo", "接口名无效")
     run("ip", "link", "show", "dev", name)
     return name
@@ -85,8 +97,6 @@ def interface():
 
 def dot():
     dev = interface()
-    if not dev:
-        return
     get = lambda cmd: run("resolvectl", cmd, dev).split(": ", 1)
     def read(cmd):
         fields = get(cmd)
@@ -134,7 +144,7 @@ def bbr():
 def network():
     what = ask("调整运行值：mtu / tfo（回车取消）:")
     if not what:
-        return
+        cancel()
     if what == "tfo":
         key = "net.ipv4.tcp_fastopen"
         read = lambda: run("sysctl", "-n", key)
@@ -146,8 +156,6 @@ def network():
     else:
         require(what == "mtu", "未知操作")
         dev = interface()
-        if not dev:
-            return
         routes = []
         for af in ("-4", "-6"):
             routes.extend(json.loads(run("ip", "-j", af, "route", "show", "table", "all", "default")))
@@ -171,7 +179,7 @@ def network():
 def mount_volume():
     uid = ask("指定数据分区的文件系统 UUID（回车取消）:")
     if not uid:
-        return
+        cancel()
     require(re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", uid), "无效 UUID")
     target = Path("/mnt") / ("vpskit-" + uid.lower())
     require(target.parent.resolve() == target.parent and not target.exists() and not target.is_symlink(), "挂载点必须由本次创建")
@@ -215,8 +223,8 @@ def mount_volume():
 
 def main():
     if not sys.stdin.isatty():
-        print("无交互终端：不执行。")
-        return
+        print("无交互终端：不执行。", file=sys.stderr)
+        sys.exit(3)
     require(os.geteuid() == 0, "需要 root")
     actions = {"dot": dot, "network": network, "mount": mount_volume, "bbr": bbr}
     mode, = sys.argv[1:]
@@ -233,7 +241,11 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except Cancelled:
+        print("已取消：未执行任何变更。", file=sys.stderr)
+        sys.exit(3)
     except EOFError:
-        print("EOF：取消")
+        print("EOF：取消", file=sys.stderr)
+        sys.exit(3)
     except (ValueError, KeyError, OSError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
         sys.exit(f"操作未完成：{exc}")

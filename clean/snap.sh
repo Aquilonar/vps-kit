@@ -207,7 +207,14 @@ snap_main() {
                 continue
             fi
             # 读回确认：必须从清单里消失。
-            if snap list 2>/dev/null | awk 'NR>1{print $1}' | grep -Fxq -- "$name"; then
+            # 但“清单读不出来”和“已消失”不能混为一谈：snap list 失败时输出为空，
+            # 老写法会把卸载失败报成成功。先判定读回本身是否成功。
+            if ! listing=$(snap list 2>/dev/null); then
+                printf '%s\n' "  无法读回 snap 清单，卸载 $name 未确认" >&2
+                failed+=("$name")
+                continue
+            fi
+            if awk 'NR>1{print $1}' <<<"$listing" | grep -Fxq -- "$name"; then
                 failed+=("$name")
             else
                 echo "  已卸载 $name（用户数据目录未删除）"

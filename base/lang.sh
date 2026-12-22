@@ -1,5 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+source "$root/lib/args.sh"
+if ! parse_module_args base/lang.sh "$@"; then exit 2; fi
+if [[ $MODE == dry ]]; then
+    echo 'dry-run：只打印将安装的语言包；不安装、不写 /etc/default/locale。'
+    exit 0
+fi
 source "$(dirname -- "$0")/../lib/packages.sh"
 . /etc/os-release
 case "$ID:$VERSION_ID" in

@@ -94,7 +94,7 @@ class TestMirror(unittest.TestCase):
                                     nonlocal work
                                     work=temp
                                     mirror["prepare"](work)
-                                mirror["apply"](src,"debian",validate)
+                                mirror["apply"](src,"debian","12",validate)
                             else:
                                 work=base
                                 packages["prepare"](work,"fixture")
@@ -103,20 +103,22 @@ class TestMirror(unittest.TestCase):
                         os.umask(prev)
 
     def test_validate_before_publish(self):
-        for distro,(name,suite,path,host,dest) in mirror['TARGETS'].items():
+        # 支持矩阵按 (发行版, 版本) 展开；每个受支持版本都要走同一条校验链。
+        for distro, table in mirror['TARGETS'].items():
+          for version,(name,suite,path,host,dest) in table.items():
             with tempfile.TemporaryDirectory() as t:
                 f=Path(t)/name
                 src=f"Types: deb\nURIs: https://{host}/{path}\nSuites: {suite}\nComponents: main\nSigned-By: /usr/share/keyrings/{distro}-archive-keyring.gpg\n"
                 f.write_text(src)
                 def reject(*args): raise ValueError('bad signature')
-                with self.assertRaises(ValueError): mirror['apply'](f,distro,reject)
+                with self.assertRaises(ValueError): mirror['apply'](f,distro,version,reject)
                 self.assertEqual(f.read_text(),src)
-                mirror['apply'](f,distro,lambda *args:None)
+                mirror['apply'](f,distro,version,lambda *args:None)
                 self.assertIn(f"https://{dest}/{path}",f.read_text())
                 identity=f.stat().st_ino
-                mirror['apply'](f,distro,lambda *args:None)
+                mirror['apply'](f,distro,version,lambda *args:None)
                 self.assertEqual(identity,f.stat().st_ino)
                 security=src.replace(f"Suites: {suite}",f"Suites: {suite}-security").replace(host,"example.invalid")
                 for bad in (src+'Trusted: yes\n', src+'\n'+security, src.replace('Types: deb','Types: deb-src')):
-                    with self.assertRaises(ValueError): mirror['render'](bad,distro)
+                    with self.assertRaises(ValueError): mirror['render'](bad,distro,version)
 if __name__=='__main__': unittest.main()

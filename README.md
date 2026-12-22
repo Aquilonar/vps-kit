@@ -14,6 +14,21 @@ bash base/preflight.sh       # 环境预检，告诉你哪些功能在这台机�
 
 **默认就是执行**，`--dry-run` 才预演。无交互终端时任何写路径都会拒绝（返回 3），不会静默执行半截。
 
+### 退出码约定
+
+全仓统一，不按模块各自发挥：
+
+| 码 | 含义 |
+|---|---|
+| 0 | 真的做完了（或本来就只读的信息型模块，如 `base/preflight.sh --dry-run`） |
+| 1 | 已经开始执行，但中途失败（已按能力回滚） |
+| 2 | 前提不满足或参数非法：缺 root、依赖缺失、发行版不支持、未知参数、非官方来源 |
+| 3 | 没有执行：无交互终端、用户取消、EOF；**不是成功** |
+
+`--dry-run` 会做只读的前提检查，把真实执行会被拒绝的理由直接列出来（例如
+“已有配置或设备”“其他监听端口未在放行计划内”）。它本身仍返回 0——预演不等于执行，
+但结论会写清楚，不让“预演通过”被误当成“真跑一定成功”。
+
 ### 组网模块怎么用
 
 三个需要你从服务商面板复制内容，脚本解析后自己执行，**不会 `eval` 你粘贴的东西**：
@@ -25,20 +40,22 @@ bash base/preflight.sh       # 环境预检，告诉你哪些功能在这台机�
 | `conn/frp.sh` | 你的 `frpc.toml` 内容 | 从 GitHub Release 装 frpc，校验是合法 toml 且有 `serverAddr`，写入 `/etc/frp/frpc.toml` |
 | `conn/ts.sh` | 不需要（官方源直接装）；登录时点它打印的链接 | 从官方源装 tailscale，`--status/--up/--down` 管理 |
 
-三者都有 `--status` 与 `--uninstall`。
+四个模块都有 `--status`；`warp`/`frp`/`komari` 还有 `--uninstall`（`frp` 另有 `--config` 用于换配置）。
 
 ### 其它
 
 推荐流程只对允许调度且输入 y 的模块执行，EOF/q 停止。SSH 认证项在菜单和推荐流程中都只显示说明，需要一个独立的手动入口。所有写路径在真正执行前都会再问一次。
 
-没有脚本下载、执行缓存或递归清理；拒绝 `--base-url`，旧 `--cache-dir` 不读写该路径。包安装本身需要现成的、管理员信任的发行版软件源，可能联网并启动服务；无确认不安装。快照不是全面安全审计，读取失败显示未知。
+`base/mirror.sh`、`base/pkgs.sh` 等基础模块没有脚本下载、执行缓存或递归清理；拒绝 `--base-url`，旧 `--cache-dir` 只做参数兼容、不读写该路径。
+
+**一个例外要说清楚**：`conn/komari.sh` 会下载并运行 Komari 官方的 `install.sh`。这是这个模块的设计前提——面板给出的命令本身就是“用这套参数跑官方安装脚本”，只有这样才能让 `--interval`、`--install-version` 等配置真正生效。约束是：脚本 URL 必须精确匹配 `raw.githubusercontent.com/komari-monitor/komari-agent/…/install.sh`（含 ref 段校验，拒绝 `..` 归一化绕过），下载后复核 `%{url_effective}` 仍等于声明地址，参数逐词过白名单。其余三个组网模块不执行远程脚本，`conn/warp.sh` 只从粘贴内容里取 token。包安装本身需要现成的、管理员信任的发行版软件源，可能联网并启动服务；无确认不安装。快照不是全面安全审计，读取失败显示未知。
 
 ### 原菜单功能对照
 
 |路径|当前支持和边界|
 |---|---|
 |base/system.sh、timezone.sh、ntp.sh|三个独立选择，均默认保持；主机名读回后更新 hosts；时区和 NTP 开关通过 timedatectl 验证。不把启用 NTP 当作已同步。|
-|base/mirror.sh|仅支持原厂 debian.sources / ubuntu.sources 简单 DEB822 格式、显式发行版 keyring。固定切换至 ftp.debian.org 或 us.archive.ubuntu.com 的 HTTPS 主镜像，暂存验证 InRelease 后才替换，保持安全仓库。传统 sources.list、自定义源及密钥不支持。非交互终端（stdin 不是终端）明确打印“非交互：未执行换源”并以退出码 3 结束，不再静默返回 0，避免被误读为已换源。|
+|base/mirror.sh|Debian 12/13（bookworm/trixie）与 Ubuntu 24.04（noble）。仅支持原厂 debian.sources / ubuntu.sources 简单 DEB822 格式、显式发行版 keyring。固定切换至 ftp.debian.org 或 us.archive.ubuntu.com 的 HTTPS 主镜像，暂存验证 InRelease 后才替换，保持安全仓库。传统 sources.list、自定义源及密钥不支持。非交互终端（stdin 不是终端）明确打印“非交互：未执行换源”并以退出码 3 结束，不再静默返回 0，避免被误读为已换源。|
 |base/pkgs.sh、lang.sh|git/vim/curl；安装发行版 locales，生成中英文 UTF-8，可选默认语言。不再隐式启动 nginx。|
 |stor/swap.sh|generator-only，整数 MiB，启动 dev-zram0.swap 并核对 /proc/swaps；拒绝已有配置/设备和容器。独立 --swapfile-mib 只新增 /swapfile，保留空间并原子替换 fstab。不要与其他存储配置并发执行。|
 |stor/mount.sh|按 UUID 选择独立数据盘的已有 ext4/xfs 分区；仅创建 /mnt/vpskit-UUID 并限制性只读挂载，不格式化、不改 fstab、不承诺开机自动挂载。仅支持可唯一识别的普通块设备拓扑。|
@@ -117,8 +134,9 @@ bash base/preflight.sh       # 环境预检，告诉你哪些功能在这台机�
 
 **离线验收基线。** 最后一次完整离线验收通过的基线是快照 MANIFEST `5d5f8166…f930`（56 文件；两态 `offline` rc=0、skips=0）。**其后功能与优化批次已修改产品代码**，因此该基线的“产品代码未变”已不再成立；当前代码需重新验收后才可引用新的基线。
 
-当前关键文件哈希（仅供追踪，不构成验收结论）：
-`hard/port.sh` 6a585592、`hard/ufw.sh` 29825cf1、`clean/snap.sh` 2f9611a7、`lib/ssh_auth.py` 0dcbd105、`lib/ssh_guard.py` 35012671、`lib/ssh_evidence.py` 55002252、`lib/mirror.py` cc7516d6、`main.sh` e88b05ab、`flow/recommended.sh` a1418a88、`hard/auth.sh` 1be70590、`conn/ts.sh` d9266df3、`base/preflight.sh` 09e9ea9b、`base/pkgs.sh` 657d5fb1、`net/bbr.sh` e15cc4bd、`net/bbr3.sh` 6be6399b、`lib/bbr3.py` 552a02a4、`lib/conn.sh` 8f5353b0、`lib/reboot.sh` c21378dc、`lib/hint.sh` 1fd1a147、`id/key.sh` dcb38797、`clean/logs.sh` abd74964、`summary.sh` 4c28dd3f。
+当前关键文件哈希（仅供追踪，不构成验收结论）：本轮的批量修复（退出码统一、`--dry-run` 语义、
+UFW 规则解析、`conn/*` 组网安装路径）已改动以下文件，哈希随之变化，因此不再逐项列出旧值。
+**这批改动之后尚未重新冻结基线**，引用哈希前请重新生成清单并复核。
 
 **测试与文档加固（第三至第五轮）。**
 - 降权目标改为常量，按 `/proc/self/status` 校验 `Uid:`/`Gid:` 四值全为 65534，`Groups:` 不得含 root 组 gid 0（由 `drop_exec` 派生的标记态额外要求为空）；`--as-65534` 仅作已降权标记；

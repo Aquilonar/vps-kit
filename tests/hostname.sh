@@ -62,5 +62,9 @@ for signal in TERM INT; do
         esac
     done
 done
-bash base/system.sh </dev/null
+# 无交互终端 = 未执行，必须返回 3（不能返回 0 让调用方以为改过了）。
+rc=0
+bash base/system.sh </dev/null >"$t/out" 2>&1 || rc=$?
+[[ $rc == 3 ]] || { cat "$t/out" >&2; echo "base/system.sh 无终端应返回 3，实际 $rc" >&2; exit 1; }
+grep -q '无交互终端' "$t/out"
 echo 'hostname fixture: PASS'

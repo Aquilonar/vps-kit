@@ -20,8 +20,9 @@ source "$root/lib/conn.sh"
 
 UNIT=komari-agent.service
 DEFAULT_INSTALLER=https://raw.githubusercontent.com/komari-monitor/komari-agent/refs/heads/main/install.sh
-# 只允许官方仓库下的安装脚本
-INSTALLER_RE='^https://raw\.githubusercontent\.com/komari-monitor/komari-agent/(refs/(heads|tags)/[A-Za-z0-9._/-]+|main|master)/install\.sh$'
+# 只允许官方仓库下的安装脚本。ref 段单独限制：不许 "."、".." 或任何含 ".." 的段，
+# 否则 curl 会按 RFC 3986 归一化，把 refs/heads/../../.. 折成其它仓库的路径。
+INSTALLER_RE='^https://raw\.githubusercontent\.com/komari-monitor/komari-agent/(refs/(heads|tags)/([A-Za-z0-9._-]+)|main|master)/install\.sh$'
 # 参数里的每个词：允许 URL/路径/数字等，禁止 shell 元字符
 TOKEN_RE='^[A-Za-z0-9._~:/?#@!%,=+*-]+$'
 
@@ -69,6 +70,15 @@ parse_panel() {
     fi
 
     [[ $url =~ $INSTALLER_RE ]] || return 1
+    # 二次校验 ref 段本身：即便正则通过，也不允许点段（curl 会把它们归一化掉）。
+    local ref=${BASH_REMATCH[3]-}
+    if [[ -n $ref ]]; then
+        [[ $ref != *..* && $ref != . && $ref != .. ]] || return 1
+    fi
+    # 再堵住空的或多余斜杠造成的空段。
+    [[ $url != *'//'* ]] || [[ $url == https://* ]] || return 1
+    local tail_path=${url#https://raw.githubusercontent.com/komari-monitor/komari-agent/}
+    [[ $tail_path != *'//'* && $tail_path != /* ]] || return 1
 
     local -a words=() ok=()
     read -r -a words <<<"$args"
@@ -89,12 +99,16 @@ parse_panel() {
 }
 
 # 下载官方安装脚本到临时文件，并做最低限度的形状检查。
+# 除了校验声明的 URL，还要校验 curl 实际请求到的最终 URL——重定向或路径归一化不能把我们带出官方仓库。
 fetch_installer() {
-    local url=$1 tmp=$2
+    local url=$1 tmp=$2 effective
     command -v curl >/dev/null 2>&1 || conn_die '缺少 curl；先运行 base/pkgs.sh'
-    curl --fail --silent --show-error --location \
+    effective=$(curl --fail --silent --show-error --location \
         --proto '=https' --proto-redir '=https' --tlsv1.2 --max-redirs 3 \
-        --output "$tmp" "$url" || conn_die "下载安装脚本失败：$url"
+        --write-out '%{url_effective}' --output "$tmp" "$url") ||
+        conn_die "下载安装脚本失败：$url"
+    [[ $effective == "$url" ]] ||
+        conn_die "最终 URL 与声明不符（声明 $url，实际 ${effective:-?}）；未执行"
     [[ -s $tmp ]] || conn_die '安装脚本为空；未执行'
     [[ $(head -c 2 "$tmp") == '#!' ]] || conn_die '下载内容不是脚本；未执行'
     grep -q 'komari-agent' "$tmp" || conn_die '下载内容不像是 komari-agent 安装脚本；未执行'
@@ -107,7 +121,7 @@ status() {
         return 1
     fi
     local ep
-    ep=$(sed -n 's/^ExecStart=.*--endpoint \([^ ]*\).*/\1/p' "/etc/systemd/system/$UNIT" | head -1)
+    ep=$(sed -n 's/^ExecStart=.*--endpoint[= ]\([^ ]*\).*/\1/p' "/etc/systemd/system/$UNIT" | head -1)
     echo "面板地址：${ep:-?}"
     echo "服务：$(systemctl is-active "$UNIT" 2>/dev/null || echo unknown)"
     if systemctl is-active --quiet "$UNIT"; then
@@ -119,7 +133,7 @@ do_uninstall() {
     (( EUID == 0 )) || conn_die '--uninstall 需要 root'
     printf '停止并卸载 komari-agent？[y/N] '
     read -r a || exit 0
-    [[ ${a,,} == y ]] || { echo '已取消。'; exit 0; }
+    [[ ${a,,} == y ]] || { echo '已取消。' >&2; exit 3; }
     systemctl disable --now "$UNIT" 2>/dev/null || true
     rm -f "/etc/systemd/system/$UNIT"
     systemctl daemon-reload 2>/dev/null || true

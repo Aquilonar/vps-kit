@@ -7,9 +7,11 @@ source "$root/lib/conn.sh"
 
 KEYRING=/usr/share/keyrings/tailscale-archive-keyring.gpg
 FPR=2596A99EAAB33821893C0A79458CA832957F5868
-URI=https://pkgs.tailscale.com/stable/debian
 COMPONENT=main
 PKGS=(tailscale)
+# 官方源按发行版分目录：Debian 在 /stable/debian，Ubuntu 在 /stable/ubuntu。
+# 用错目录时 apt-get update 会 404，且只在联网后才暴露。
+URI=''
 
 suite=''
 detect_suite() {
@@ -17,9 +19,9 @@ detect_suite() {
     # shellcheck disable=SC1091
     . /etc/os-release
     case ${ID:-}:${VERSION_ID:-} in
-        debian:12) suite=bookworm ;;
-        debian:13) suite=trixie ;;
-        ubuntu:24.04) suite=noble ;;
+        debian:12)   suite=bookworm; URI=https://pkgs.tailscale.com/stable/debian ;;
+        debian:13)   suite=trixie;   URI=https://pkgs.tailscale.com/stable/debian ;;
+        ubuntu:24.04) suite=noble;   URI=https://pkgs.tailscale.com/stable/ubuntu ;;
         *) conn_die "不支持的发行版 ${ID:-?} ${VERSION_ID:-?}；仅支持 Debian 12/13 与 Ubuntu 24.04" ;;
     esac
 }
@@ -52,7 +54,7 @@ do_down() {
     (( EUID == 0 )) || conn_die '--down 需要 root'
     printf '断开并登出本机 Tailscale？[y/N] '
     read -r a || exit 0
-    [[ ${a,,} == y ]] || { echo '已取消。'; exit 0; }
+    [[ ${a,,} == y ]] || { echo '已取消。' >&2; exit 3; }
     tailscale down
     tailscale logout
     echo '已断开并登出。'

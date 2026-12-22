@@ -5,6 +5,8 @@ import io
 import ipaddress
 import json
 import os
+import re
+import select
 from pathlib import Path
 import pty
 import shutil
@@ -1118,6 +1120,38 @@ class EntryTests(unittest.TestCase):
                     result=subprocess.run([*cmd,flag],cwd=base,stdin=subprocess.DEVNULL,capture_output=True)
                     self.assertEqual(result.returncode,code, result.stderr)
 
+    def answer_prompts(self,p,master):
+        """按输出逐个回答 [y/N/q] 提示：只有 Fail2ban 那一问答 y，其余答 n。
+
+        比预置一串答复更稳：被 blocked() 拦下或不读输入的步骤不会让位置错开。
+        """
+        out=b""
+        answered=0
+        last_end=0
+        token=b"[y/N/q]"
+        while True:
+            ready,_,_=select.select([p.stdout],[],[],15)
+            if not ready:
+                break
+            chunk=os.read(p.stdout.fileno(),4096)
+            if not chunk:
+                break
+            out+=chunk
+            prompts=out.count(token)
+            while answered<prompts:
+                idx=-1
+                for _ in range(answered+1):
+                    idx=out.index(token,idx+1)
+                # 提示以空格结尾、不带换行，所以“上一行”会把前一个问题也裹进来。
+                # 只取上一个提示结束到本提示之间的文本，才是这一问的题目。
+                question=out[last_end:idx].decode("utf-8","replace")
+                os.write(master,b"y\n" if "Fail2ban" in question else b"n\n")
+                last_end=idx+len(token)
+                answered+=1
+            if b"\xe6\xad\xa5\xe9\xaa\xa4\xe5\x88\x97\xe8\xa1\xa8\xe7\xbb\x93\xe6\x9d\x9f" in out:  # 步骤列表结束
+                break
+        return out
+
     def test_menus_do_not_dispatch_auth(self):
         with tempfile.TemporaryDirectory() as d:
             base=Path(d)
@@ -1125,6 +1159,22 @@ class EntryTests(unittest.TestCase):
                 dest=base/name
                 dest.parent.mkdir(exist_ok=True)
                 shutil.copyfile(ROOT/name,dest)
+            # 推荐流程里的每个步骤都换成一个只记账的桩：本用例验证的是
+            # “流程会不会调度 auth”，不是“真实模块在这台机器上能不能跑”。
+            # 用真模块会让 Unix 权限、依赖等环境因素决定断言结果。
+            # 桩按流程定义生成，因此加/删步骤都不会让位置错开。
+            steps = re.findall(r'run_one\s+"[^"]*"\s+"([^"]+)"', (ROOT/"flow/recommended.sh").read_text())
+            for rel in steps:
+                dest=base/rel
+                dest.parent.mkdir(parents=True,exist_ok=True)
+                put(dest,f'echo "step:{rel}" >> "$CALLS"\n')
+            # 模块会 source lib/ 下的公共库（args.sh / packages.sh / hint.sh …）。
+            # 整个 lib/ 一起复制，避免逐个补文件导致夹具与真实布局漂移。
+            (base/"lib").mkdir(exist_ok=True)
+            for helper in (ROOT/"lib").glob("*.sh"):
+                shutil.copyfile(helper,base/"lib"/helper.name)
+            for helper in (ROOT/"lib").glob("*.py"):
+                shutil.copyfile(helper,base/"lib"/helper.name)
             put(base/"hard/auth.sh",'echo "auth:$*" >> "$CALLS"\nexit 22\n')
             put(base/"hard/f2b.sh",'echo "f2b:$*" >> "$CALLS"\n')
             virt=base/"bin/systemd-detect-virt"
@@ -1132,25 +1182,34 @@ class EntryTests(unittest.TestCase):
             virt.chmod(0o755)
             calls=base/"calls"
             env=dict(PATH=str(virt.parent)+":/usr/bin:/bin",CALLS=str(calls))
+            # 不能在测试里写死“第 N 步是 f2b”：推荐流程一加步骤就会错位。
+            # 也不能只按步骤数推算——被 blocked() 拦下的步骤（port/ufw）和只显示说明的
+            # 步骤（auth）根本不读输入，位置会整体偏移。
+            # 因此这里改为按提示逐个应答：只有 f2b 那一问回答 y，其余一律 n。
+            steps = re.findall(r'run_one\s+"[^"]*"\s+"([^"]+)"', (base/"flow/recommended.sh").read_text())
+            self.assertIn("hard/f2b.sh", steps, "推荐流程里没有 hard/f2b.sh，本用例失去意义")
             scenarios = (
-                ("main.sh",["--apply"],"5\n2\nq\nq\n",[]),
-                ("main.sh",["--recommended","--apply"],"n\n"*15 + "y\n" + "n\n"*9,["f2b:"]),
-                ("flow/recommended.sh",["--apply"],"n\n"*15 + "y\n" + "n\n"*9,["f2b:"]),
+                ("main.sh",["--apply"],"5\n2\nq\nq\n",[],False),
+                ("main.sh",["--recommended","--apply"],None,["f2b:"],True),
+                ("flow/recommended.sh",["--apply"],None,["f2b:"],True),
             )
-            for entry,args,replies,record in scenarios:
+            for entry,args,replies,record,interactive in scenarios:
                 with self.subTest(entry=entry,args=args):
                     calls.unlink(missing_ok=True)
                     master,slave=os.openpty()
                     try:
                         with subprocess.Popen(["bash",entry,*args], cwd=base, env=env, stdin=slave,
                                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as p:
-                            os.write(master,replies.encode())
-                            try:
-                                out,_=p.communicate(timeout=6)
-                            except subprocess.TimeoutExpired:
-                                p.kill()
-                                p.communicate()
-                                raise
+                            if interactive:
+                                out=self.answer_prompts(p,master)
+                            else:
+                                os.write(master,replies.encode())
+                                try:
+                                    out,_=p.communicate(timeout=15)
+                                except subprocess.TimeoutExpired:
+                                    p.kill()
+                                    p.communicate()
+                                    raise
                     finally:
                         os.close(slave)
                         os.close(master)
@@ -1158,7 +1217,14 @@ class EntryTests(unittest.TestCase):
                     self.assertEqual(p.returncode,0,output)
                     self.assertIn("仅手动/未执行",output)
                     self.assertNotIn("[y/N/q]",next(line for line in output.splitlines() if "仅手动/未执行" in line))
-                    self.assertEqual(calls.read_text().splitlines() if calls.exists() else [],record)
+                    recorded=calls.read_text().splitlines() if calls.exists() else []
+                    self.assertFalse([c for c in recorded if c.startswith("auth:")],
+                                     f"auth 被调度了：{recorded}")
+                    if record:
+                        for want in record:
+                            self.assertIn(want,recorded)
+                    else:
+                        self.assertEqual(recorded,[])
 
     def test_real_parser_required(self):
         # 本机必须具备真实 sshd 配置解析器与 ssh-keygen，否则这条用例无法验证“真实解析”

@@ -11,6 +11,10 @@ ensure_dropped "$repo/tests/ufw.sh" "$@"
 expect_rc_self_test
 cd "$repo"
 t=$(mktemp -d)
+# UFW 未启用时没有 Default 行，代码会读 /etc/default/ufw 的持久策略；
+# 夹具用独立文件，既不依赖宿主是否装了 ufw，也不改真实配置。
+export UFW_DEFAULTS_FILE="$t/ufw.default"
+printf 'DEFAULT_INPUT_POLICY="ALLOW"\nDEFAULT_OUTPUT_POLICY="ACCEPT"\n' >"$UFW_DEFAULTS_FILE"
 trap 'rm -rf -- "$t"' EXIT
 
 # PATH sentinel: any sshd/ss/systemctl/journalctl/findmnt/ufw invocation is recorded
@@ -61,6 +65,7 @@ if grep -q '^ufw ' "$t/calls" 2>/dev/null; then echo 'dry-run invoked ufw' >&2; 
 source hard/ufw.sh
 
 LISTEN=''
+ULISTEN=''
 CONNS=''
 STATE_ACTIVE=inactive
 STATE_INCOMING=allow
@@ -75,13 +80,22 @@ change_log=()
 fail_action=''
 
 fixture_status() {
-    local rule
+    local rule entry spec from
+    # 真实的 ufw：未启用时只有 Status 一行，没有 Default 行。
     printf 'Status: %s\n' "$STATE_ACTIVE"
-    printf 'Default: %s (incoming), %s (outgoing), deny (routed)\n\n' "$STATE_INCOMING" "$STATE_OUTGOING"
+    if [[ $STATE_ACTIVE == active ]]; then
+        printf 'Default: %s (incoming), %s (outgoing), deny (routed)\n\n' "$STATE_INCOMING" "$STATE_OUTGOING"
+    else
+        printf '\n'
+    fi
     printf 'To                         Action      From\n'
     printf -- '--                         ------      ----\n'
-    for rule in "${STATE_RULES[@]}"; do
-        printf '%s                     ALLOW IN    Anywhere\n' "$rule"
+    # 条目可以是 "22/tcp"（对所有来源放行）或 "22/tcp@10.0.0.0/8"（仅该来源）。
+    for entry in ${STATE_RULES[@]+"${STATE_RULES[@]}"}; do
+        spec=${entry%%@*}
+        from=Anywhere
+        [[ $entry == *@* ]] && from=${entry#*@}
+        printf '%s                     ALLOW IN    %s\n' "$spec" "$from"
     done
     for rule in ${STATE_DENY[@]+"${STATE_DENY[@]}"}; do
         printf '%s                     DENY IN     Anywhere\n' "$rule"
@@ -93,6 +107,7 @@ probe() {
         ss)
             case "$*" in
                 'ss -H -lntp') printf '%s\n' "$LISTEN" ;;
+                'ss -H -lnup') printf '%s\n' "$ULISTEN" ;;
                 'ss -H -ntp state established') printf '%s\n' "$CONNS" ;;
                 *) return 91 ;;
             esac
@@ -107,8 +122,12 @@ probe() {
             esac
             ;;
         ufw)
-            [[ "$*" == 'ufw status verbose' ]] || return 93
-            fixture_status
+            case "$*" in
+                'ufw status verbose') fixture_status ;;
+                'ufw app info OpenSSH') printf 'Port: 22/tcp\n' ;;
+                'ufw app info Samba') printf 'Port: 137,138/udp|139,445/tcp\n' ;;
+                *) return 93 ;;
+            esac
             ;;
         *) return 94 ;;
     esac
@@ -131,7 +150,7 @@ change() {
             ;;
         'ufw delete allow '*)
             local keep=() rule
-            for rule in "${STATE_RULES[@]}"; do [[ $rule == "$4" ]] || keep+=("$rule"); done
+            for rule in "${STATE_RULES[@]}"; do [[ ${rule%%@*} == "$4" ]] || keep+=("$rule"); done
             STATE_RULES=(${keep[@]+"${keep[@]}"})
             ;;
         'ufw default deny incoming') STATE_INCOMING=deny ;;
@@ -150,6 +169,7 @@ ufw_root() { return 0; }
 ufw_console() { return 0; }
 
 reset_fixture() {
+    ULISTEN=''
     LISTEN=$'LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=100,fd=3))\nLISTEN 0 128 [::]:2222 [::]:* users:(("sshd",pid=100,fd=4))\nLISTEN 0 128 0.0.0.0:8080 0.0.0.0:* users:(("web",pid=200,fd=5))'
     CONNS=$'ESTAB 0 0 192.0.2.10:22 198.51.100.9:50000 users:(("sshd",pid=301,fd=7))\nESTAB 0 0 [2001:db8::10]:2222 [2001:db8::9]:50001 users:(("sshd",pid=302,fd=8))'
     STATE_ACTIVE=active
@@ -331,6 +351,68 @@ run_main 2 --experimental-apply --allow 8080/tcp <<< 'ALLOW 22/tcp 2222/tcp 8080
 grep -q 'DENY/REJECT' "$t/out"
 (( ${#change_log[@]} == 0 ))
 STATE_DENY=()
+
+# 13b) 带来源限制的 ALLOW 不算“已放行”：翻成默认拒绝后该端口只剩受限来源可达。
+#      老解析只数字段、忽略 From 列，会把它当作全局放行，读回校验也一起误判（SSH 锁死）。
+reset_fixture
+STATE_RULES=('22/tcp@10.0.0.0/8' '2222/tcp' '8080/tcp')
+change_log=()
+run_main 0 --experimental-apply --allow 8080/tcp <<< 'ALLOW 22/tcp 2222/tcp 8080/tcp'
+# 必须补一条真正的全局 22/tcp 放行，而不是跳过。
+grep -qx 'ufw allow 22/tcp ' <(printf '%s\n' "${change_log[@]}") \
+    || { cat "$t/out" >&2; echo '带来源的 22/tcp 放行被误判为全局放行（未补放行）' >&2; exit 1; }
+# 读回后确实存在 Anywhere 形式，且受限条目仍在（没有被悄悄删掉）。
+[[ " ${STATE_RULES[*]} " == *' 22/tcp '* ]]
+[[ " ${STATE_RULES[*]} " == *' 22/tcp@10.0.0.0/8 '* ]]
+
+# 13c) 应用名形式的 DENY 要能映射到端口：OpenSSH -> 22/tcp 阻断，无关端口不受影响。
+reset_fixture
+STATE_DENY=('OpenSSH')
+change_log=()
+run_main 2 --experimental-apply --allow 8080/tcp <<< 'ALLOW 22/tcp 2222/tcp 8080/tcp'
+grep -q 'DENY/REJECT' "$t/out"
+(( ${#change_log[@]} == 0 ))
+
+# 13d) 无法映射到端口的 DENY（未知应用名）按“覆盖一切”阻断，不能猜。
+reset_fixture
+STATE_DENY=('SomeUnknownApp')
+change_log=()
+run_main 2 --experimental-apply --allow 8080/tcp <<< 'ALLOW 22/tcp 2222/tcp 8080/tcp'
+(( ${#change_log[@]} == 0 ))
+STATE_DENY=()
+
+# 13e) UFW 未启用时 ufw status 没有 Default 行，必须回退到 /etc/default/ufw，
+#      否则新机器上唯一的写路径永远被“无法解析默认策略”挡住。
+reset_fixture
+STATE_ACTIVE=inactive
+STATE_INCOMING=allow
+STATE_OUTGOING=allow
+STATE_RULES=()
+change_log=()
+run_main 0 --experimental-apply --allow 8080/tcp <<< 'ALLOW 22/tcp 2222/tcp 8080/tcp'
+grep -qv '无法解析当前 UFW 默认策略' "$t/out"
+[[ $STATE_ACTIVE == active ]]
+# 持久策略是 ALLOW/ACCEPT -> 需要把 incoming 收紧成 deny；outgoing 已是 ACCEPT(=allow)，
+# 不应再发 ufw default allow outgoing（术语没统一时这里会多发一条）。
+[[ ${change_log[*]} == 'ufw allow 22/tcp  ufw allow 2222/tcp  ufw allow 8080/tcp  ufw default deny incoming  ufw --force enable ' ]]
+
+# 13f) UDP 监听必须可见：默认拒绝会连 UDP 一起掐断，而 ss -lntp 看不到它们。
+reset_fixture
+ULISTEN=$'UNCONN 0 0 0.0.0.0:51820 0.0.0.0:* users:(("wg-quick",pid=400,fd=4))'
+change_log=()
+run_main 2 --experimental-apply --allow 8080/tcp <<< 'ALLOW 22/tcp 2222/tcp 8080/tcp'
+grep -q '51820/udp' "$t/out" \
+    || { cat "$t/out" >&2; echo '未声明的 UDP 监听没有出现在阻断原因里' >&2; exit 1; }
+(( ${#change_log[@]} == 0 ))
+
+# 13g) 声明了 udp 就应放行，且计划里带 /udp 规格（不能只比 /tcp）。
+reset_fixture
+ULISTEN=$'UNCONN 0 0 0.0.0.0:51820 0.0.0.0:* users:(("wg-quick",pid=400,fd=4))'
+change_log=()
+run_main 0 --experimental-apply --allow 8080/tcp --allow 51820/udp <<< 'ALLOW 22/tcp 2222/tcp 8080/tcp 51820/udp'
+grep -qx 'ufw allow 51820/udp ' <(printf '%s\n' "${change_log[@]}") \
+    || { cat "$t/out" >&2; echo 'UDP 放行没有进入执行计划' >&2; exit 1; }
+ULISTEN=''
 
 # 14) every mutating fixture invocation stayed within the fixed UFW argv vocabulary.
 reset_fixture

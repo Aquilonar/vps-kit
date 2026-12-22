@@ -12,14 +12,36 @@ from email.parser import Parser
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit
 
+# 发行版支持矩阵：key 是 Ubuntu 风格的最低版本（"12"/"13"/"24.04"）。
+# 与 conn/ts.sh、lib/bbr3.py、base/preflight.sh 保持一致；任何一处新增版本都要同时改这里，
+# 否则会出现“preflight 说支持、真正安装却拒绝”的矛盾。
 TARGETS = {
-    "debian": ("debian.sources", "bookworm", "debian", "deb.debian.org", "ftp.debian.org"),
-    "ubuntu": ("ubuntu.sources", "noble", "ubuntu", "archive.ubuntu.com", "us.archive.ubuntu.com"),
+    "debian": {
+        "12": ("debian.sources", "bookworm", "debian", "deb.debian.org", "ftp.debian.org"),
+        "13": ("debian.sources", "trixie", "debian", "deb.debian.org", "ftp.debian.org"),
+    },
+    "ubuntu": {
+        "24.04": ("ubuntu.sources", "noble", "ubuntu", "archive.ubuntu.com", "us.archive.ubuntu.com"),
+    },
 }
 
 
-def render(text, distro, expected=None, switch=True):
-    _, suite, path, host, mirror = TARGETS[distro]
+def target(distro, version=None):
+    """按发行版（和版本）取目标；版本省略时取唯一项，多项则要求显式版本。"""
+    table = TARGETS.get(distro)
+    if not table:
+        raise ValueError("不支持的发行版")
+    if version is None:
+        if len(table) != 1:
+            raise ValueError("该发行版有多个受支持版本，需要显式指定")
+        return next(iter(table.values()))
+    if version not in table:
+        raise ValueError("不支持的发行版版本")
+    return table[version]
+
+
+def render(text, distro, version=None, expected=None, switch=True):
+    _, suite, path, host, mirror = target(distro, version)
     key = f"/usr/share/keyrings/{distro}-archive-keyring.gpg"
     chunks = re.split(r"(\n[ \t]*\n)", text)
     count = 0
@@ -126,11 +148,11 @@ def verify_indexes(lists, expected, distro, key):
             raise ValueError("归档已过期")
 
 
-def apply(source, distro, validate):
+def apply(source, distro, version, validate):
     if not source.is_file() or source.resolve() != source or source.stat().st_nlink != 1:
         raise ValueError("拒绝非普通源文件")
     before = source.read_bytes()
-    proposed = render(before.decode(), distro)
+    proposed = render(before.decode(), distro, version)
     with tempfile.TemporaryDirectory(dir=source.parent) as temp:
         stage = Path(temp)/source.name
         control(stage, proposed)
@@ -159,12 +181,13 @@ def main():
     import platform
     release = platform.freedesktop_os_release()
     distro = release["ID"]
-    if (distro,release["VERSION_ID"]) not in (("debian","12"),("ubuntu","24.04")):
-        raise ValueError("不支持的发行版")
-    name,_,path,_,mirror = TARGETS[distro]
+    version = release.get("VERSION_ID", "")
+    name,_,path,_,mirror = target(distro, version)
     source = Path("/etc/apt/sources.list.d")/name
     print(f"仅更新 {source} 主仓库为 https://{mirror}/{path}，保留安全仓库。")
-    if input("在线验证签名索引并保存？[y/N] ").lower() != "y": return
+    if input("在线验证签名索引并保存？[y/N] ").lower() != "y":
+        print("已取消：未修改任何文件。", file=sys.stderr)
+        raise SystemExit(3)
     if os.geteuid()!=0 or source.stat().st_uid!=0 or stat.S_IMODE(source.stat().st_mode)&0o022:
         raise ValueError("需要 root 和安全的配置文件权限")
     def validate(stage, temp):
@@ -178,7 +201,7 @@ def main():
         expected = []
         render(stage.read_text(), distro, expected, switch=False)
         verify_indexes(lists, expected, distro, Path(f"/usr/share/keyrings/{distro}-archive-keyring.gpg"))
-    apply(source,distro,validate)
+    apply(source,distro,version,validate)
     print("镜像验证通过并已保存；尚未刷新全局 APT 索引。")
 
 if __name__=="__main__":

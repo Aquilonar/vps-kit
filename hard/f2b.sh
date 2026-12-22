@@ -1,5 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+source "$root/lib/args.sh"
+if ! parse_module_args hard/f2b.sh "$@"; then exit 2; fi
+if [[ $MODE == dry ]]; then
+    echo 'dry-run：只打印将安装的 fail2ban 与启用步骤；不安装、不改 sshd。'
+    exit 0
+fi
 source "$(dirname -- "$0")/../lib/packages.sh"
 source "$(dirname -- "$0")/../lib/hint.sh"
 [[ -t 0 ]] || exit 3
@@ -13,4 +20,7 @@ systemctl start fail2ban
 systemctl is-active --quiet fail2ban
 fail2ban-client ping
 fail2ban-client status sshd || { echo '服务可用，但 sshd jail 未验证；未覆盖已有 jail。' >&2; exit 1; }
-keep_terminal_confirm 'Fail2ban 配置' || true
+keep_terminal_confirm 'Fail2ban 配置' || {
+    printf '%s\n' '未确认新会话可登录：本次不视为完成，请人工确认后再继续。' >&2
+    exit 1
+}

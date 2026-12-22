@@ -183,7 +183,7 @@ do_uninstall() {
     (( EUID == 0 )) || conn_die '--uninstall 需要 root'
     printf '停止并卸载 frpc？[y/N] '
     read -r a || exit 0
-    [[ ${a,,} == y ]] || { echo '已取消。'; exit 0; }
+    [[ ${a,,} == y ]] || { echo '已取消。' >&2; exit 3; }
     systemctl disable --now "$UNIT" 2>/dev/null || true
     rm -f "/etc/systemd/system/$UNIT"
     systemctl daemon-reload 2>/dev/null || true
@@ -192,6 +192,10 @@ do_uninstall() {
 }
 
 start_service() {
+    # 先确保 unit 真的存在：以前这里直接 enable --now，而生成 unit 的函数从未被调用，
+    # 导致每次都停在“启动失败”。
+    write_unit || return 1
+    [[ -f /etc/systemd/system/$UNIT ]] || { echo "未生成 /etc/systemd/system/$UNIT；未启动" >&2; return 1; }
     systemctl enable --now "$UNIT" || conn_die "启动 $UNIT 失败"
     sleep 1
     if ! systemctl is-active --quiet "$UNIT"; then
@@ -221,13 +225,15 @@ main() {
         config)
             (( EUID == 0 )) || conn_die '--config 需要 root'
             [[ -t 0 ]] || conn_die '需要交互终端'
-            prompt_config; local rc=$?
-            (( rc == 0 )) && start_service
-            return $rc ;;
+            local rc=0
+            prompt_config || rc=$?
+            (( rc == 0 )) || return $rc
+            start_service || return $?
+            return 0 ;;
     esac
 
     local arch=''
-    arch=$(arch_tag 2>/dev/null || true)
+    arch=$(arch_tag) || conn_die "不支持的架构 $(uname -m)；未做任何修改"
     if [[ $mode == dry ]]; then
         echo 'dry-run：frp 客户端计划'
         echo "  1. 读取 $API 取最新 tag"
